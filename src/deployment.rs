@@ -36,7 +36,12 @@ impl DiskIdentity {
 
     pub fn has_binding(&self) -> bool {
         self.has_device_identifier()
-            || (!self.topology.is_empty() && !self.partition_table_id.is_empty())
+            || (!self.topology.is_empty()
+                && crate::shared::storage::valid_uuid(&self.partition_table_id)
+                && self
+                    .partition_table_id
+                    .bytes()
+                    .any(|b| b.is_ascii_hexdigit() && b != b'0'))
     }
 
     pub fn same_physical_disk(&self, found: &Self) -> bool {

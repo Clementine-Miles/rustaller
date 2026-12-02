@@ -29,6 +29,8 @@ pub enum Target {
 }
 
 impl Target {
+    /// Nominal physical or guest-assigned RAM. Live headroom is measured
+    /// separately after startup and before disk erasure.
     pub const fn minimum_ram_mb(self) -> u64 {
         match self {
             Self::Alpine | Self::Debian => 512,
@@ -66,15 +68,15 @@ pub fn validate_host_arch(machine: &str) -> Result<(), ArchitectureError> {
     }
 }
 
-pub fn validate_ram(target: Target, available_mb: u64) -> Result<(), RamError> {
+pub fn validate_ram(target: Target, total_mb: u64) -> Result<(), RamError> {
     let required_mb = target.minimum_ram_mb();
-    if available_mb >= required_mb {
+    if total_mb >= required_mb {
         Ok(())
     } else {
         Err(RamError {
             target,
             required_mb,
-            available_mb,
+            available_mb: total_mb,
         })
     }
 }
@@ -101,7 +103,7 @@ impl fmt::Display for RamError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{} requires at least {} MB RAM (available: {} MB)",
+            "{} requires at least {} MiB of installed RAM (detected: {} MiB)",
             self.target, self.required_mb, self.available_mb
         )
     }

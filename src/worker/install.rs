@@ -1,23 +1,26 @@
 //! Identity-bound Alpine Live entry. Never call this on the source host.
 //! There is exactly one final reboot, and only after a verified target install.
-use crate::command::{CommandError, CommandRunner, CommandSpec, OutputMode, run_checked};
+use crate::command::{
+    CancellableRunner, CommandError, CommandInterrupts, CommandRunner, CommandSpec, OutputMode,
+    run_checked,
+};
 use crate::deployment::{DeploymentError, DeploymentManifest, DiskIdentity, read_manifest};
 use crate::fsutil::effective_uid;
 use crate::host::disk::{KernelBlock, KernelDisk, device_number, partition_geometry};
 use crate::host::handoff::{confirmation_for_plan, observe_disk};
 use crate::host::lifecycle::{LifecycleError, LiveBoundary};
 use crate::plan_file::PrivatePlanFile;
+use crate::shared::resources::{self, MemorySnapshot, ResourceError};
 use crate::shared::storage::{DiskLayout, PartitionEnvironment, create_partitions};
 use crate::targets::install::{self, InstallError};
-use crate::worker::live::{
-    LivePreflightError, ValidatedLivePlan, parse_free_memory_mb, validate_live_plan,
-};
+use crate::worker::live::{LivePreflightError, ValidatedLivePlan, validate_live_plan_for_runtime};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InstallOutcome {
@@ -31,10 +34,12 @@ pub enum LiveInstallError {
     Filesystem(io::Error),
     Deployment(DeploymentError),
     Authorization(crate::host::handoff::HandoffError),
+    Devices(String),
     Preflight(LivePreflightError),
     Network(super::initrd_network::InitrdNetworkError),
     Command(CommandError),
     Target(InstallError),
+    Resources(ResourceError),
     Storage(crate::shared::storage::StorageError),
     Lifecycle(LifecycleError),
 }
@@ -45,10 +50,12 @@ impl std::fmt::Display for LiveInstallError {
             Self::Filesystem(e) => write!(f, "Live installation filesystem error: {e}"),
             Self::Deployment(e) => e.fmt(f),
             Self::Authorization(e) => e.fmt(f),
+            Self::Devices(error) => write!(f, "Live device resolution failed: {error}"),
             Self::Preflight(e) => e.fmt(f),
             Self::Network(e) => e.fmt(f),
             Self::Command(e) => e.fmt(f),
             Self::Target(e) => e.fmt(f),
+            Self::Resources(e) => e.fmt(f),
             Self::Storage(e) => e.fmt(f),
             Self::Lifecycle(e) => e.fmt(f),
         }
@@ -78,6 +85,11 @@ impl From<CommandError> for LiveInstallError {
 impl From<InstallError> for LiveInstallError {
     fn from(e: InstallError) -> Self {
         Self::Target(e)
+    }
+}
+impl From<ResourceError> for LiveInstallError {
+    fn from(error: ResourceError) -> Self {
+        Self::Resources(error)
     }
 }
 impl From<crate::shared::storage::StorageError> for LiveInstallError {
@@ -122,7 +134,6 @@ pub fn run_from_files<R: CommandRunner>(
     )?;
     validate_live_root(filesystem.trim())?;
     let architecture = capture(runner, "uname", ["-m"], "live-verify-architecture")?;
-    let memory = capture(runner, "free", ["-m"], "live-check-ram-before-prepare")?;
     let mut plan_file = PrivatePlanFile::open(plan_path).map_err(LivePreflightError::from)?;
     let plan = plan_file.read().map_err(LivePreflightError::from)?;
     plan_file.persist();
@@ -136,13 +147,10 @@ pub fn run_from_files<R: CommandRunner>(
             "private plan does not match the source installation authorization",
         ));
     }
-    let plan = validate_live_plan(
-        plan,
-        architecture.trim(),
-        parse_free_memory_mb(&memory)?,
-        crate::RUNTIME_VERSION,
-    )?;
+    let plan = validate_live_plan_for_runtime(plan, architecture.trim(), crate::RUNTIME_VERSION)?;
     install::validate_install_options(&plan, &manifest)?;
+    let interrupts = CommandInterrupts::install()?;
+    let signal_cancellation = interrupts.cancellation();
     let boundary = LiveBoundary::open()?;
     let ready = boundary.begin()?;
     announce(&format!(
@@ -153,23 +161,36 @@ pub fn run_from_files<R: CommandRunner>(
     // openssh is in the verified overlay APK world, so recovery must become
     // available before any long package/stage3 download can fail.
     install::start_recovery_ssh(runner, &plan)?;
-    if !ready {
+    if !ready || cancel_if_interrupted(&boundary, &interrupts)? {
         announce("Installation cancelled in Alpine Live. The disk was left intact.");
         return Ok(InstallOutcome::Rescue);
     }
+    resources::validate_live_memory(plan.plan(), MemorySnapshot::read()?, 0)?;
     let work = Path::new("/run/rustaller");
     DirBuilder::new().mode(0o700).create(work)?;
     let _lock = InstallLock::create(work)?;
-    let assets = install::prepare(runner, &plan, &manifest, work)?;
+    let preparation = {
+        let mut interruptible = CancellableRunner::new(runner, signal_cancellation.clone());
+        let mut preparatory = boundary.preparation_runner(&mut interruptible);
+        install::prepare(&mut preparatory, &plan, &manifest, work)
+    };
+    if cancel_if_interrupted(&boundary, &interrupts)? {
+        announce("Installation preparation cancelled. The disk was left intact.");
+        return Ok(InstallOutcome::Rescue);
+    }
+    let assets = preparation?;
     install::start_live_services(runner, &plan)?;
     if plan.plan().hold == Some(1) {
         announce("Alpine Live rescue is ready. No disk changes were made.");
         return Ok(InstallOutcome::Rescue);
     }
-    super::initrd_network::verify_live_network(runner, plan.plan(), &manifest)
+    let interfaces = super::initrd_network::verify_live_network(runner, plan.plan(), &manifest)
         .map_err(LiveInstallError::Network)?;
     let disk = select_bound_disk(runner, &manifest.disk)?;
-    verify_unmounted_disk(runner, &disk)?;
+    let devices = super::devices::ResolvedLiveDevices::discover(disk, interfaces)
+        .map_err(LiveInstallError::Devices)?;
+    let disk = &devices.disk;
+    verify_unmounted_disk(runner, disk)?;
     crate::host::preflight::validate_virtualization(Path::new("/"))
         .map_err(LiveInstallError::Invalid)?;
     let firmware = crate::host::preflight::inspect_firmware(Path::new("/"))
@@ -182,14 +203,16 @@ pub fn run_from_files<R: CommandRunner>(
     // Rebind only after every supplied stable identity and the byte size match.
     let mut rebound = plan.plan().clone();
     rebound.target_disk = Some(disk.device.clone());
-    let memory = capture(runner, "free", ["-m"], "live-check-ram-before-wipe")?;
-    let rebound = validate_live_plan(
-        rebound,
-        architecture.trim(),
-        parse_free_memory_mb(&memory)?,
-        crate::RUNTIME_VERSION,
-    )?;
+    let rebound =
+        validate_live_plan_for_runtime(rebound, architecture.trim(), crate::RUNTIME_VERSION)?;
     install::validate_install_options(&rebound, &manifest)?;
+    resources::validate_storage(
+        rebound.plan(),
+        firmware,
+        disk.size_bytes,
+        assets.gentoo_tar_bytes(),
+    )?;
+    resources::validate_live_memory(rebound.plan(), MemorySnapshot::read()?, 0)?;
     let root = Path::new("/os");
     match fs::symlink_metadata(root) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -215,12 +238,12 @@ pub fn run_from_files<R: CommandRunner>(
     };
     // Repeat the complete candidate selection and check that the selected
     // gendisk, its partition geometry and its usage have not changed.
-    if select_bound_disk(runner, &manifest.disk)? != disk {
+    if select_bound_disk(runner, &manifest.disk)? != *disk {
         return Err(LiveInstallError::Invalid(
             "target disk identity changed before partitioning",
         ));
     }
-    verify_unmounted_disk(runner, &disk)?;
+    verify_unmounted_disk(runner, disk)?;
     crate::shared::storage::validate_disk_geometry(runner, &disk.device, firmware)?;
     if disk.kernel.partitions()? != disk.partitions {
         return Err(LiveInstallError::Invalid(
@@ -228,26 +251,54 @@ pub fn run_from_files<R: CommandRunner>(
         ));
     }
     disk.kernel.verify_idle()?;
-    if !boundary.start_erasure()? {
+    if cancel_if_interrupted(&boundary, &interrupts)? || !boundary.start_erasure()? {
         announce("Installation cancelled before the disk erasure boundary.");
         return Ok(InstallOutcome::Rescue);
     }
-    create_partitions(runner, &layout, &environment)?;
-    if let Err(error) = crate::shared::storage::mount_target(runner, &layout, root) {
-        let _ = unmount_target(runner, root);
-        return Err(error.into());
-    }
-    let result = install_mounted(runner, root, &rebound, &manifest, &assets, &layout);
+    let mut mount_attempted = false;
+    let result = (|| -> Result<(), LiveInstallError> {
+        let mut installing = CancellableRunner::new(runner, signal_cancellation.clone());
+        create_partitions(&mut installing, &layout, &environment)?;
+        mount_attempted = true;
+        crate::shared::storage::mount_target(&mut installing, &layout, root)?;
+        install_mounted(
+            &mut installing,
+            root,
+            &rebound,
+            &manifest,
+            &assets,
+            &layout,
+            &devices,
+        )
+    })();
     if let Err(error) = result {
-        // Unmount only our own target tree. Never reboot an incomplete install.
-        let _ = unmount_target(runner, root);
-        announce(
-            "Installation failed. Alpine Live and recovery SSH remain running; no final reboot was requested.",
-        );
+        // Cleanup must run outside the cancelled command scope.
+        let mdev = command(
+            "rc-service",
+            ["-q", "mdev", "start"],
+            "live-recover-device-events",
+        )
+        .deadline(Duration::from_secs(10));
+        if let Err(restart_error) = run_checked(runner, &mdev) {
+            eprintln!("rustaller-worker: cannot restore Live device events: {restart_error}");
+        }
+        if mount_attempted && let Err(unmount_error) = unmount_target(runner, root) {
+            eprintln!("rustaller-worker: target cleanup failed: {unmount_error}");
+        }
+        if interrupts.requested() {
+            announce(
+                "Installation interrupted after entering the disk erasure phase. Alpine Live recovery remains available.",
+            );
+        } else {
+            announce(
+                "Installation failed. Alpine Live and recovery SSH remain running. No final reboot was requested.",
+            );
+        }
         return Err(error);
     }
     unmount_target(runner, root)?;
-    checked(runner, "sync", [] as [&str; 0], "live-final-sync")?;
+    let mut finishing = CancellableRunner::new(runner, signal_cancellation);
+    checked(&mut finishing, "sync", [] as [&str; 0], "live-final-sync")?;
     boundary.installed()?;
     announce(&format!(
         "RUSTALLER_INSTALL_COMPLETE target={} firmware={}",
@@ -258,8 +309,23 @@ pub fn run_from_files<R: CommandRunner>(
         announce("Installation verified. Reboot manually to enter the new system.");
         return Ok(InstallOutcome::Held);
     }
-    checked(runner, "reboot", [] as [&str; 0], "live-one-final-reboot")?;
+    checked(
+        &mut finishing,
+        "reboot",
+        [] as [&str; 0],
+        "live-one-final-reboot",
+    )?;
     Ok(InstallOutcome::Installed)
+}
+
+fn cancel_if_interrupted(
+    boundary: &LiveBoundary,
+    interrupts: &CommandInterrupts,
+) -> Result<bool, LifecycleError> {
+    if interrupts.requested() {
+        boundary.cancel()?;
+    }
+    boundary.is_cancelled()
 }
 
 /// Commit the cancellation before checking the old disk, so the installer
@@ -374,6 +440,7 @@ fn install_mounted<R: CommandRunner>(
     manifest: &DeploymentManifest,
     assets: &install::PreparedAssets,
     layout: &DiskLayout,
+    devices: &super::devices::ResolvedLiveDevices,
 ) -> Result<(), LiveInstallError> {
     layout.verify_mounts(root)?;
     let root_uuid = filesystem_uuid(runner, &layout.root_partition())?;
@@ -383,7 +450,7 @@ fn install_mounted<R: CommandRunner>(
     install::bootstrap(runner, root, plan, manifest, assets, layout)?;
     mount_pseudo(runner, root)?;
     install::configure(
-        runner, root, plan, manifest, assets, layout, &root_uuid, &efi_uuid,
+        runner, root, plan, manifest, assets, layout, &root_uuid, &efi_uuid, devices,
     )?;
     Ok(())
 }
@@ -531,6 +598,10 @@ fn verify_unmounted_disk<R: CommandRunner>(
         line.split_whitespace()
             .nth(2)
             .is_some_and(|number| numbers.iter().any(|dev| dev == number))
+            || line
+                .split_once(" - ")
+                .and_then(|(_, rest)| rest.split_whitespace().nth(1))
+                .is_some_and(|source| descendants.iter().any(|path| path == source))
     }) {
         return Err(LiveInstallError::Invalid(
             "a target block-device descendant is still mounted",

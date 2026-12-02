@@ -5,15 +5,20 @@ use crate::deployment::{
     DeploymentManifest, NetworkInterface, parse_interface_address, read_manifest,
 };
 use crate::fsutil::{atomic_replace, effective_uid};
-use crate::host::sources;
-use crate::model::{InstallPlan, Target};
+use crate::model::InstallPlan;
 use crate::plan_file::PrivatePlanFile;
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
 use std::net::IpAddr;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+#[path = "initrd_dhcp.rs"]
+mod dhcp;
+pub use dhcp::{run_dhcp_event, run_dhcp_interface};
+pub(crate) use dhcp::{stage_dhcp_hooks, stage_live_dhcp};
 
 const DNS_SEED: &str = "configs/source-resolver";
 const MAX_RESOLVER_BYTES: usize = 16 * 1024;
@@ -76,11 +81,31 @@ impl From<io::Error> for InitrdNetworkError {
 }
 
 pub fn interface_for_mac(link_output: &str, mac_addr: &str) -> Option<String> {
-    let names = super::firstboot::eth_names_by_mac(link_output, mac_addr, false);
-    match names.as_slice() {
-        [name] if crate::deployment::valid_interface_name(name) => Some(name.clone()),
-        _ => None,
+    super::firstboot::resolve_link(link_output, mac_addr)
+        .ok()
+        .map(|link| link.name)
+}
+
+/// A verified link in the currently running Alpine kernel.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ResolvedLiveInterface {
+    pub(crate) mac: String,
+    pub(crate) name: String,
+    pub(crate) sysfs_path: PathBuf,
+}
+
+fn resolve_live_link(root: &Path, link: &super::firstboot::Link, mac: &str) -> io::Result<PathBuf> {
+    let path = root.join("sys/class/net").join(&link.name).canonicalize()?;
+    let current_mac = fs::read_to_string(path.join("address"))?;
+    let current_index = fs::read_to_string(path.join("ifindex"))?;
+    if !current_mac.trim().eq_ignore_ascii_case(mac)
+        || current_index.trim().parse::<u32>().ok() != Some(link.index)
+    {
+        return Err(io::Error::other(format!(
+            "planned MAC {mac} changed during Live enumeration"
+        )));
     }
+    Ok(path)
 }
 
 fn addresses_from_ip_output(output: &str, family: AddressFamily) -> impl Iterator<Item = &str> {
@@ -120,6 +145,21 @@ pub fn gateway_from_route_output(output: &str) -> Option<String> {
 /// The initrd and Live installer read the same private handoff plan and manifest.
 pub fn run_from_files<R: CommandRunner>(runner: &mut R) -> Result<(), InitrdNetworkError> {
     let root = Path::new("/");
+    let (plan, manifest) = read_live_network_inputs()?;
+    let options = &plan.system;
+    let dns_seed = read_dns_seed(root)?;
+    apply_network_policy(
+        runner,
+        root,
+        &manifest,
+        &options.network,
+        &options.dns,
+        dns_seed.as_ref(),
+        options.explicit_network.is_some(),
+    )
+}
+
+fn read_live_network_inputs() -> Result<(InstallPlan, DeploymentManifest), InitrdNetworkError> {
     if effective_uid() != 0
         || !fs::read_to_string("/proc/cmdline")?
             .split_whitespace()
@@ -137,17 +177,7 @@ pub fn run_from_files<R: CommandRunner>(runner: &mut R) -> Result<(), InitrdNetw
         .map_err(|_| InitrdNetworkError::InvalidInput)?;
     let manifest = read_manifest(Path::new("/configs/deployment.manifest"))
         .map_err(|_| InitrdNetworkError::InvalidInput)?;
-    let options = &plan.system;
-    let dns_seed = read_dns_seed(root)?;
-    apply_network_policy(
-        runner,
-        root,
-        &manifest,
-        &options.network,
-        &options.dns,
-        dns_seed.as_ref(),
-        options.explicit_network.is_some(),
-    )
+    Ok((plan, manifest))
 }
 
 /// Seed only valid, non-local upstream resolvers. The systemd stub cannot work
@@ -269,6 +299,20 @@ pub fn apply_network_policy<R: CommandRunner>(
     let resolver = dns
         .resolv_conf()
         .map_err(|_| InitrdNetworkError::InvalidInput)?;
+    let resolver_path = root.join("etc/resolv.conf");
+    if let Some(resolver) = resolver {
+        atomic_replace(&resolver_path, resolver.as_bytes(), 0o644)?;
+    } else if read_bounded_resolver(&resolver_path)
+        .ok()
+        .and_then(|text| parse_resolver(&text))
+        .is_none()
+        && let Some(seed) = dns_seed
+        && let Some(contents) = seed
+            .resolv_conf()
+            .map_err(|_| InitrdNetworkError::InvalidInput)?
+    {
+        atomic_replace(&resolver_path, contents.as_bytes(), 0o644)?;
+    }
     checked(
         runner,
         "ip",
@@ -276,10 +320,10 @@ pub fn apply_network_policy<R: CommandRunner>(
         "initrd-loopback-up",
     )?;
     for network in &manifest.network {
-        let interface = wait_for_interface(runner, &network.mac)?;
+        let interface = wait_for_interface(runner, &network.mac)?.name;
         reject_wireless(root, &interface)?;
         let live_ipv6 = requires_live_ipv6(network, policy.ipv6, explicit);
-        configure_ipv6(root, &interface, policy, network, live_ipv6)?;
+        configure_ipv6(root, &interface, policy, network, live_ipv6, explicit)?;
         if let Some(mtu) = policy.mtu {
             checked(
                 runner,
@@ -350,13 +394,20 @@ pub fn apply_network_policy<R: CommandRunner>(
                 network.dhcp4
             };
             if dhcp {
-                let client = if family.ipv6() { "udhcpc6" } else { "udhcpc" };
-                let lease = checked(
-                    runner,
-                    "timeout",
-                    ["15", client, "-i", &interface, "-f", "-q", "-n"],
-                    "initrd-configured-dhcp",
-                );
+                let client = dhcp::client(family);
+                let mut args = vec!["-i", &interface, "-f", "-q", "-n", "-s", dhcp::hook(family)];
+                if family == AddressFamily::Ipv4 {
+                    args.extend(["-O", "staticroutes"]);
+                }
+                let command = CommandSpec::new(client, args)
+                    .phase("initrd-configured-dhcp")
+                    .deadline(Duration::from_secs(15))
+                    .env(dhcp::MAC_ENV, &network.mac)
+                    .stdin(CommandInput::Null);
+                let lease = runner
+                    .run(&command)
+                    .map_err(InitrdNetworkError::Command)
+                    .and_then(|output| require_success(&command, output.status));
                 if let Err(error) = lease {
                     // RA-driven policies may obtain an address without a
                     // stateful DHCPv6 lease. Only accept independently
@@ -376,20 +427,6 @@ pub fn apply_network_policy<R: CommandRunner>(
                 wait_for_family(runner, &interface, network, family)?;
             }
         }
-    }
-    let path = root.join("etc/resolv.conf");
-    if let Some(explicit) = resolver {
-        atomic_replace(&path, explicit.as_bytes(), 0o644)?;
-    } else if read_bounded_resolver(&path)
-        .ok()
-        .and_then(|text| parse_resolver(&text))
-        .is_none()
-        && let Some(seed) = dns_seed
-        && let Some(contents) = seed
-            .resolv_conf()
-            .map_err(|_| InitrdNetworkError::InvalidInput)?
-    {
-        atomic_replace(&path, contents.as_bytes(), 0o644)?;
     }
     Ok(())
 }
@@ -434,6 +471,7 @@ fn configure_ipv6(
     policy: &NetworkConfig,
     network: &NetworkInterface,
     live_ipv6: bool,
+    explicit: bool,
 ) -> Result<(), InitrdNetworkError> {
     let directory = root.join("proc/sys/net/ipv6/conf").join(interface);
     if !directory.is_dir() {
@@ -458,6 +496,18 @@ fn configure_ipv6(
     ] {
         fs::write(directory.join(name), if value { "1\n" } else { "0\n" })?;
     }
+    // The kernel owns RA/SLAAC, and only the authorized default-route link
+    // accepts RA default routers. DHCPv6 is independent of both settings.
+    if ra {
+        fs::write(
+            directory.join("accept_ra_defrtr"),
+            if explicit || network.ipv6_gateway.is_some() {
+                "1\n"
+            } else {
+                "0\n"
+            },
+        )?;
+    }
     Ok(())
 }
 
@@ -474,17 +524,17 @@ fn reject_wireless(root: &Path, interface: &str) -> Result<(), InitrdNetworkErro
 fn wait_for_interface<R: CommandRunner>(
     runner: &mut R,
     mac: &str,
-) -> Result<String, InitrdNetworkError> {
+) -> Result<super::firstboot::Link, InitrdNetworkError> {
+    let mut last_error = None;
     for _ in 0..20 {
         let links = probe(runner, ["-o", "link"])?;
-        if let Some(name) = interface_for_mac(&links, mac) {
-            return Ok(name);
+        match super::firstboot::resolve_link(&links, mac) {
+            Ok(link) => return Ok(link),
+            Err(error) => last_error = Some(error),
         }
         checked(runner, "sleep", ["1"], "initrd-wait-interface")?;
     }
-    Err(InitrdNetworkError::Configuration(
-        "cannot bind a unique interface to the recorded MAC",
-    ))
+    Err(last_error.expect("interface inventory was sampled").into())
 }
 
 fn wait_for_family<R: CommandRunner>(
@@ -571,72 +621,57 @@ pub(crate) fn verify_live_network<R: CommandRunner>(
     runner: &mut R,
     plan: &InstallPlan,
     manifest: &DeploymentManifest,
-) -> Result<(), InitrdNetworkError> {
+) -> Result<Vec<ResolvedLiveInterface>, InitrdNetworkError> {
     let links = probe(runner, ["-o", "link"])?;
-    for network in &manifest.network {
-        let interface = interface_for_mac(&links, &network.mac).ok_or(
-            InitrdNetworkError::Configuration("planned MAC is missing or ambiguous after kexec"),
-        )?;
-        reject_wireless(Path::new("/"), &interface)?;
-        let attributes = probe(runner, ["-o", "link", "show", "dev", &interface])?;
-        let carrier_up = attributes
-            .lines()
-            .next()
-            .and_then(|line| line.split_once('<'))
-            .and_then(|(_, flags)| flags.split_once('>'))
-            .is_some_and(|(flags, _)| flags.split(',').any(|flag| flag == "LOWER_UP"));
-        if !carrier_up
-            || !check_family(runner, &interface, network, AddressFamily::Ipv4)?
+    let current = manifest
+        .network
+        .iter()
+        .map(|network| super::firstboot::resolve_link(&links, &network.mac))
+        .collect::<io::Result<Vec<_>>>()?;
+    dhcp::wait_for_live_leases(Path::new("/"), plan, manifest, &current)?;
+    let links = probe(runner, ["-o", "link"])?;
+    let mut resolved = Vec::with_capacity(manifest.network.len());
+    for (network, observed) in manifest.network.iter().zip(current) {
+        let link = super::firstboot::resolve_link(&links, &network.mac)?;
+        if link.index != observed.index {
+            return Err(io::Error::other(format!(
+                "planned MAC {} moved to another Live interface during verification",
+                network.mac
+            ))
+            .into());
+        }
+        let sysfs_path = resolve_live_link(Path::new("/"), &link, &network.mac)?;
+        reject_wireless(Path::new("/"), &link.name)?;
+        if !link.up || !link.carrier {
+            return Err(io::Error::other(format!(
+                "planned Live interface {} {}",
+                link.name,
+                if link.up {
+                    "has no carrier"
+                } else {
+                    "is administratively down"
+                }
+            ))
+            .into());
+        }
+        if !check_family(runner, &link.name, network, AddressFamily::Ipv4)?
             || (requires_live_ipv6(
                 network,
                 plan.system.network.ipv6,
                 plan.system.explicit_network.is_some(),
-            ) && !check_family(runner, &interface, network, AddressFamily::Ipv6)?)
+            ) && !check_family(runner, &link.name, network, AddressFamily::Ipv6)?)
         {
             return Err(InitrdNetworkError::Configuration(
                 "planned link, address or route changed before disk erase",
             ));
         }
+        resolved.push(ResolvedLiveInterface {
+            mac: network.mac.clone(),
+            name: link.name,
+            sysfs_path,
+        });
     }
-    let endpoints = match plan.target {
-        Target::Debian => vec![format!(
-            "{}/dists/{}/InRelease",
-            sources::DEBIAN_ARCHIVE,
-            manifest.debian_codename
-        )],
-        Target::Arch => ["core", "extra"]
-            .map(|repo| format!("{}/{repo}/os/x86_64/{repo}.db", sources::ARCH_MIRROR))
-            .to_vec(),
-        // Alpine's authenticated APK transactions and Gentoo's authenticated
-        // stage3 already exercise their repositories before disk erase.
-        _ => vec![],
-    };
-    for endpoint in endpoints {
-        // Preserve normal curl environment (proxy and public CA file) without
-        // copying any credentials into the command arguments or error output.
-        checked(
-            runner,
-            "curl",
-            [
-                "--disable",
-                "--fail",
-                "--silent",
-                "--head",
-                "--location",
-                "--proto",
-                "=https",
-                "--proto-redir",
-                "=https",
-                "--connect-timeout",
-                "10",
-                "--max-time",
-                "30",
-                endpoint.as_str(),
-            ],
-            "live-repository-reachability",
-        )?;
-    }
-    Ok(())
+    Ok(resolved)
 }
 
 fn probe<R: CommandRunner, const N: usize>(
@@ -659,6 +694,7 @@ fn checked<R: CommandRunner, const N: usize>(
 ) -> Result<(), InitrdNetworkError> {
     let command = CommandSpec::new(program, args)
         .phase(phase)
+        .deadline(Duration::from_secs(3))
         .stdin(CommandInput::Null)
         .stdout_mode(OutputMode::Discard)
         .stderr_mode(OutputMode::Discard);

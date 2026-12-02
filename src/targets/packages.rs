@@ -251,207 +251,330 @@ pub fn emerge_package_set_for_plan(
     Ok(packages)
 }
 
-/// Verify every installed kernel has the selected filesystem and storage/network
-/// drivers needed by this guest. This uses authenticated package-owned module
-/// inventories, not the capabilities of the Alpine Live kernel.
-pub fn verify_boot_driver_support(
+/// Check the actual native boot inputs against the drivers of the resolved
+/// Live guest. Boot-critical loadable modules and their dependencies must
+/// also appear in the matching initramfs. Network and FAT drivers can load
+/// from the target after the root filesystem is mounted.
+pub(super) fn verify_boot_driver_support(
+    runner: &mut impl CommandRunner,
     root: &Path,
+    target: Target,
     filesystem: &str,
-    disk_device: &str,
-    interfaces: &[crate::deployment::NetworkInterface],
+    devices: &crate::worker::devices::ResolvedLiveDevices,
 ) -> Result<(), String> {
     use std::collections::BTreeSet;
-    use std::fs;
-    validate_root(root).map_err(|e| e.to_string())?;
+    validate_root(root).map_err(|error| error.to_string())?;
     if !matches!(filesystem, "xfs" | "ext4") {
         return Err("unsupported target root filesystem".into());
     }
-    let mut required = BTreeSet::from([filesystem.to_owned(), "vfat".to_owned()]);
-    let disk = Path::new(disk_device)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or("invalid target disk name")?;
-    let storage = visible_device_modules(&Path::new("/sys/class/block").join(disk));
-    required.extend(storage.iter().cloned());
-    // Standard guest device names still establish the frontend when optional
-    // sysfs driver/module links are absent (including built-in Live drivers).
-    let needs_scsi = disk.starts_with("sd");
-    if disk.starts_with("vd") {
-        required.insert("virtio_blk".into());
-    } else if disk.starts_with("xvd") {
-        required.insert("xen_blkfront".into());
-    } else if disk.starts_with("nvme") {
-        required.insert("nvme".into());
-    } else if needs_scsi {
-        required.insert("sd_mod".into());
+    let mut early = devices.storage_drivers.clone();
+    early.insert(filesystem.into());
+    let mut late = BTreeSet::from(["vfat".to_owned()]);
+    for (_, drivers) in &devices.network {
+        late.extend(drivers.iter().cloned());
     }
-    for interface in interfaces {
-        if !crate::deployment::valid_interface_name(&interface.name) {
-            return Err("invalid target network interface".into());
-        }
-        required.extend(visible_device_modules(
-            &Path::new("/sys/class/net").join(&interface.name),
-        ));
+    let policy = BootDriverPolicy {
+        target,
+        early,
+        late,
+    };
+    for (image, release) in super::boot::native_pairs(root)? {
+        policy.verify(runner, root, &image, &release)?;
     }
-    let canonical_root = fs::canonicalize(root).map_err(|e| e.to_string())?;
-    let modules = fs::canonicalize(root.join("lib/modules"))
-        .map_err(|_| "target kernel module inventory is missing")?;
-    if !modules.starts_with(&canonical_root) {
-        return Err("kernel modules escape target root".into());
-    }
-    let releases = fs::read_dir(&modules)
-        .map_err(|e| e.to_string())?
-        .take(17)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())?;
-    if releases.is_empty() || releases.len() > 16 {
-        return Err("require 1-16 installed kernel module releases".into());
-    }
-    let mut checked_releases = 0;
-    for release in releases {
-        if !release.file_type().map_err(|e| e.to_string())?.is_dir() {
-            continue;
-        }
-        checked_releases += 1;
-        let mut present = BTreeSet::new();
-        for (file, dependency) in [("modules.builtin", false), ("modules.dep", true)] {
-            let path = release.path().join(file);
-            let metadata = fs::symlink_metadata(&path)
-                .map_err(|_| format!("missing {file} for installed kernel"))?;
-            if !metadata.is_file() || metadata.len() > 8 * 1024 * 1024 {
-                return Err("invalid kernel module inventory".into());
-            }
-            let text = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-            for line in text.lines().filter(|line| !line.is_empty()) {
-                let path = if dependency {
-                    line.split_once(':').ok_or("invalid modules.dep")?.0
-                } else {
-                    line
-                };
-                let path = Path::new(path);
-                if path
-                    .components()
-                    .any(|part| !matches!(part, std::path::Component::Normal(_)))
-                {
-                    return Err("unsafe module inventory path".into());
-                }
-                let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-                    return Err("invalid module inventory filename".into());
-                };
-                let name = name
-                    .strip_suffix(".xz")
-                    .or_else(|| name.strip_suffix(".zst"))
-                    .or_else(|| name.strip_suffix(".gz"))
-                    .unwrap_or(name);
-                let Some(name) = name.strip_suffix(".ko") else {
-                    return Err("invalid module inventory extension".into());
-                };
-                let name = name.replace('-', "_");
-                // Built-ins need no external payload. Required loadable drivers
-                // must actually exist inside the target, not just in a stale depmod file.
-                if dependency && required.contains(&name) {
-                    let actual = fs::canonicalize(release.path().join(path))
-                        .map_err(|_| format!("required module {name} has no payload"))?;
-                    if !actual.starts_with(&canonical_root) || !actual.is_file() {
-                        return Err("required module escapes target root".into());
-                    }
-                }
-                present.insert(name);
-            }
-        }
-        if let Some(missing) = required.iter().find(|name| !present.contains(*name)) {
-            return Err(format!(
-                "installed kernel {} lacks required driver {missing}",
-                release.file_name().to_string_lossy()
-            ));
-        }
-        // SCSI frontend names do not identify their controller. If sysfs could
-        // not identify one, require a supported controller in the installed image.
-        if needs_scsi
-            && !storage.iter().any(|name| {
-                matches!(
-                    name.as_str(),
-                    "virtio_scsi"
-                        | "vmw_pvscsi"
-                        | "hv_storvsc"
-                        | "ahci"
-                        | "mptspi"
-                        | "mpt3sas"
-                        | "megaraid_sas"
-                )
-            })
-            && ![
-                "virtio_scsi",
-                "vmw_pvscsi",
-                "hv_storvsc",
-                "ahci",
-                "mptspi",
-                "mpt3sas",
-                "megaraid_sas",
-            ]
-            .iter()
-            .any(|name| present.contains(*name))
-        {
-            return Err("installed kernel has no supported SCSI disk controller".into());
-        }
-    }
-    if checked_releases == 0 {
-        return Err("target has no installed kernel module releases".into());
-    }
-    Ok(())
+    let groups = [&policy.early, &policy.late]
+        .map(|names| names.iter().cloned().collect::<Vec<_>>().join(" "));
+    let text = format!(
+        "RUSTALLER-BOOT-DRIVERS-1\n{target}\n{}\n{}\n",
+        groups[0], groups[1]
+    );
+    crate::shared::configure::write_config::<ConfigurationError>(
+        &root.join(BOOT_DRIVERS),
+        text.as_bytes(),
+        0o600,
+    )
+    .map_err(|error| error.to_string())
 }
 
-fn visible_device_modules(device: &Path) -> std::collections::BTreeSet<String> {
-    use std::{collections::BTreeSet, fs};
-    let mut modules = BTreeSet::new();
-    let Ok(mut device) = fs::canonicalize(device) else {
-        return modules;
-    };
-    for _ in 0..24 {
-        if !device.starts_with("/sys/devices") {
-            break;
+const BOOT_DRIVERS: &str = "etc/rustaller/boot-drivers";
+
+pub(super) struct BootDriverPolicy {
+    target: Target,
+    early: std::collections::BTreeSet<String>,
+    late: std::collections::BTreeSet<String>,
+}
+
+impl BootDriverPolicy {
+    pub(super) fn read(root: &Path) -> Result<Option<Self>, String> {
+        let path = root.join(BOOT_DRIVERS);
+        match std::fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.to_string()),
+            Ok(metadata) if metadata.is_file() && metadata.len() <= 16 * 1024 => {}
+            Ok(_) => return Err("invalid Rustaller boot driver policy file".into()),
         }
-        if let Ok(module) = fs::canonicalize(device.join("driver/module"))
-            .or_else(|_| fs::canonicalize(device.join("driver")))
-            && let Some(name) = module.file_name().and_then(|name| name.to_str())
-            && let name = match name {
-                "sd" => "sd_mod".to_owned(),
-                "vbd" => "xen_blkfront".to_owned(),
-                "vif" => "xen_netfront".to_owned(),
-                name => name.replace('-', "_"),
+        let text = read_config(&path).map_err(|e| e.to_string())?;
+        let lines: Vec<_> = text.lines().collect();
+        let ["RUSTALLER-BOOT-DRIVERS-1", target, early, late] = lines.as_slice() else {
+            return Err("invalid Rustaller boot driver policy".into());
+        };
+        let target = match *target {
+            "Alpine" => Target::Alpine,
+            "Arch" => Target::Arch,
+            "Debian" => Target::Debian,
+            "Gentoo" => Target::Gentoo,
+            _ => return Err("unsupported boot driver policy target".into()),
+        };
+        let names = |value: &str| {
+            value
+                .split_ascii_whitespace()
+                .map(|name| {
+                    if name.len() > 128
+                        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    {
+                        return Err("invalid driver in Rustaller boot driver policy".into());
+                    }
+                    Ok(name.to_owned())
+                })
+                .collect::<Result<std::collections::BTreeSet<_>, String>>()
+        };
+        let early = names(early)?;
+        let late = names(late)?;
+        if early.is_empty() || !late.contains("vfat") {
+            return Err("incomplete Rustaller boot driver policy".into());
+        }
+        Ok(Some(Self {
+            target,
+            early,
+            late,
+        }))
+    }
+
+    pub(super) fn verify(
+        &self,
+        runner: &mut impl CommandRunner,
+        root: &Path,
+        image: &Path,
+        release: &str,
+    ) -> Result<(), String> {
+        let early_modules = self.verify_modules(root, release)?;
+        if !early_modules.is_empty() {
+            let listing = initramfs_listing(runner, root, self.target, image)?;
+            let contents = initramfs_modules(&listing, release);
+            if let Some(missing) = early_modules.difference(&contents).next() {
+                return Err(format!(
+                    "native initramfs for kernel {release} lacks boot-critical module {missing}"
+                ));
             }
-            && matches!(
-                name.as_str(),
-                "virtio_blk"
-                    | "virtio_scsi"
-                    | "virtio_pci"
-                    | "sd_mod"
-                    | "vmw_pvscsi"
-                    | "hv_storvsc"
-                    | "xen_blkfront"
-                    | "nvme"
-                    | "nvme_core"
-                    | "ahci"
-                    | "mptspi"
-                    | "mpt3sas"
-                    | "megaraid_sas"
-                    | "virtio_net"
-                    | "xen_netfront"
-                    | "hv_netvsc"
-                    | "vmxnet3"
-                    | "e1000"
-                    | "e1000e"
-                    | "ena"
-                    | "gve"
-            )
-        {
-            modules.insert(name);
         }
-        if !device.pop() {
-            break;
+        Ok(())
+    }
+
+    pub(super) fn verify_modules(
+        &self,
+        root: &Path,
+        release: &str,
+    ) -> Result<std::collections::BTreeSet<String>, String> {
+        let early = verify_module_tree(root, release, &self.early)?;
+        verify_module_tree(root, release, &self.late)?;
+        Ok(early)
+    }
+}
+
+fn verify_module_tree(
+    root: &Path,
+    release: &str,
+    required: &std::collections::BTreeSet<String>,
+) -> Result<std::collections::BTreeSet<String>, String> {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::fs;
+    let modules = super::boot::module_tree(root, release)?
+        .ok_or_else(|| format!("module tree or depmod metadata for kernel {release} is missing"))?;
+    let read = |name: &str| -> Result<String, String> {
+        let path = modules.join(name);
+        let metadata = fs::symlink_metadata(&path)
+            .map_err(|_| format!("missing {name} for kernel {release}"))?;
+        if !metadata.is_file() || metadata.len() > 8 * 1024 * 1024 {
+            return Err(format!("invalid {name} for kernel {release}"));
+        }
+        fs::read_to_string(path).map_err(|error| error.to_string())
+    };
+    let builtin = read("modules.builtin")?
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|path| module_name(relative_module_path(path, release)))
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    let dependency_list = read("modules.dep")?;
+    let mut by_path = BTreeMap::new();
+    let mut by_name = BTreeMap::new();
+    for line in dependency_list.lines().filter(|line| !line.is_empty()) {
+        let (path, dependencies) = line.split_once(':').ok_or("invalid modules.dep entry")?;
+        let path = relative_module_path(path, release);
+        by_name.entry(module_name(path)?).or_insert(path);
+        if by_path.insert(path, dependencies).is_some() {
+            return Err("duplicate path in modules.dep".into());
         }
     }
-    modules
+    let mut paths = Vec::new();
+    for name in required.difference(&builtin) {
+        paths.push(
+            *by_name.get(name).ok_or_else(|| {
+                format!("installed kernel {release} lacks required driver {name}")
+            })?,
+        );
+    }
+    let mut checked = BTreeSet::new();
+    while let Some(path) = paths.pop() {
+        let name = module_name(path)?;
+        if !checked.insert(name.clone()) {
+            continue;
+        }
+        let payload = fs::canonicalize(modules.join(path))
+            .map_err(|_| format!("required module {name} for kernel {release} has no payload"))?;
+        if !payload.starts_with(&modules) || !payload.is_file() {
+            return Err(format!("invalid payload for required module {name}"));
+        }
+        paths.extend(
+            by_path
+                .get(path)
+                .ok_or("required dependency missing from modules.dep")?
+                .split_whitespace()
+                .map(|path| relative_module_path(path, release)),
+        );
+    }
+    Ok(checked)
+}
+
+fn relative_module_path<'a>(path: &'a str, release: &str) -> &'a str {
+    let absolute = path.strip_prefix("/usr").unwrap_or(path);
+    absolute
+        .strip_prefix("/lib/modules/")
+        .and_then(|path| path.strip_prefix(release))
+        .and_then(|path| path.strip_prefix('/'))
+        .unwrap_or(path)
+}
+
+fn module_name(path: &str) -> Result<String, String> {
+    let path = Path::new(path);
+    if path
+        .components()
+        .any(|part| !matches!(part, std::path::Component::Normal(_)))
+    {
+        return Err("unsafe kernel module inventory path".into());
+    }
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("invalid kernel module inventory filename")?;
+    let name = name
+        .strip_suffix(".xz")
+        .or_else(|| name.strip_suffix(".zst"))
+        .or_else(|| name.strip_suffix(".gz"))
+        .unwrap_or(name);
+    Ok(name
+        .strip_suffix(".ko")
+        .ok_or("invalid kernel module inventory extension")?
+        .replace('-', "_"))
+}
+
+fn initramfs_modules(listing: &str, release: &str) -> std::collections::BTreeSet<String> {
+    let expected = format!("lib/modules/{release}/");
+    listing
+        .split_whitespace()
+        .filter_map(|word| {
+            let word = word
+                .strip_prefix("./")
+                .unwrap_or(word)
+                .trim_start_matches('/');
+            let file = word
+                .strip_prefix("usr/")
+                .unwrap_or(word)
+                .strip_prefix(&expected)?;
+            module_name(file).ok()
+        })
+        .collect()
+}
+
+fn initramfs_listing(
+    runner: &mut impl CommandRunner,
+    root: &Path,
+    target: Target,
+    image: &Path,
+) -> Result<String, String> {
+    use crate::command::{CommandSpec, OutputMode, capture_checked, run_pipeline_checked};
+    let canonical_root = std::fs::canonicalize(root).map_err(|error| error.to_string())?;
+    let in_target = Path::new("/").join(
+        image
+            .strip_prefix(&canonical_root)
+            .map_err(|_| "initramfs path escapes target root")?,
+    );
+    let listing = if target == Target::Alpine {
+        use std::io::Read;
+        let mut magic = [0u8; 6];
+        std::fs::File::open(image)
+            .and_then(|mut file| file.read_exact(&mut magic))
+            .map_err(|error| {
+                format!("cannot read native initramfs {}: {error}", image.display())
+            })?;
+        let (decoder, flags): (&str, &[&str]) = match magic {
+            [0x1f, 0x8b, ..] => ("gzip", &["-dc"]),
+            [0xfd, b'7', b'z', b'X', b'Z', 0x00] => ("xzcat", &[]),
+            [0x28, 0xb5, 0x2f, 0xfd, ..] => ("zstd", &["-dc"]),
+            [0x04, 0x22, 0x4d, 0x18, ..] | [0x02, 0x21, 0x4c, 0x18, ..] => ("lz4", &["-dc"]),
+            [b'0', b'7', b'0', b'7', b'0', b'1' | b'2'] => ("cat", &[]),
+            _ => {
+                return Err(format!(
+                    "unsupported native Alpine initramfs format in {}",
+                    image.display()
+                ));
+            }
+        };
+        run_pipeline_checked(
+            runner,
+            &[
+                super::install::command(
+                    decoder,
+                    flags
+                        .iter()
+                        .map(std::ffi::OsStr::new)
+                        .chain(std::iter::once(image.as_os_str())),
+                    "alpine-read-native-initramfs",
+                ),
+                super::install::command("cpio", ["-it"], "alpine-list-native-initramfs")
+                    .capture_limit(4 * 1024 * 1024)
+                    .stdout_mode(OutputMode::Capture)
+                    .stderr_mode(OutputMode::Capture),
+            ],
+        )
+        .map(|output| output.stdout)
+    } else {
+        let tool = match target {
+            Target::Debian => "lsinitramfs",
+            Target::Arch => "lsinitcpio",
+            Target::Gentoo => "lsinitrd",
+            _ => return Err("unsupported initramfs inspection target".into()),
+        };
+        let mut args = Vec::new();
+        let program = if root == Path::new("/") {
+            tool
+        } else {
+            args.extend([root.as_os_str(), tool.as_ref()]);
+            "chroot"
+        };
+        if target == Target::Arch {
+            args.push("-l".as_ref());
+        }
+        args.push(in_target.as_os_str());
+        let spec: CommandSpec = super::install::command(program, args, "list-native-initramfs")
+            .capture_limit(4 * 1024 * 1024);
+        capture_checked(runner, &spec)
+    }
+    .map_err(|error| {
+        format!(
+            "cannot inspect native initramfs {}: {error}",
+            image.display()
+        )
+    })?;
+    String::from_utf8(listing).map_err(|_| "invalid native initramfs inventory".into())
 }
 
 pub const PRESERVED_ROOTS: &[&str] = &[
@@ -637,4 +760,49 @@ pub fn arch_policy(existing: &str, strip_docs: bool) -> Result<String, Configura
     result.push_str(&options);
     result.push_str(&existing[section_end..]);
     Ok(result)
+}
+
+#[cfg(test)]
+mod boot_driver_tests {
+    use super::*;
+    use crate::test_support::Scratch;
+    use std::collections::BTreeSet;
+    use std::fs;
+
+    #[test]
+    fn boot_drivers_require_the_matching_module_tree_and_initramfs() {
+        let scratch = Scratch::new("kernel-drivers");
+        let release = "6.19-test";
+        let tree = scratch.0.join("lib/modules").join(release);
+        let storage = "kernel/drivers/block/virtio_blk.ko.zst";
+        let bus = "kernel/drivers/virtio/virtio.ko.zst";
+        for path in [storage, bus] {
+            fs::create_dir_all(tree.join(path).parent().unwrap()).unwrap();
+        }
+        fs::write(tree.join("modules.builtin"), "kernel/fs/ext4/ext4.ko\n").unwrap();
+        fs::write(
+            tree.join("modules.dep"),
+            format!("{storage}: {bus}\n{bus}:\n"),
+        )
+        .unwrap();
+        let early = BTreeSet::from(["ext4".into(), "virtio_blk".into()]);
+        assert!(verify_module_tree(&scratch.0, release, &early).is_err());
+        fs::write(tree.join(storage), "storage").unwrap();
+        assert!(verify_module_tree(&scratch.0, release, &early).is_err());
+        fs::write(tree.join(bus), "bus").unwrap();
+        let found = verify_module_tree(&scratch.0, release, &early).unwrap();
+        assert_eq!(
+            found,
+            BTreeSet::from(["virtio".into(), "virtio_blk".into()])
+        );
+        let listing = format!("usr/lib/modules/{release}/{storage}\nlib/modules/6.18-test/{bus}\n");
+        assert_eq!(
+            found
+                .difference(&initramfs_modules(&listing, release))
+                .collect::<Vec<_>>(),
+            vec!["virtio"],
+        );
+        fs::write(tree.join("modules.dep"), "../escape.ko:\n").unwrap();
+        assert!(verify_module_tree(&scratch.0, release, &early).is_err());
+    }
 }

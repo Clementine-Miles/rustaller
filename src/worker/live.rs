@@ -2,6 +2,7 @@ use crate::command::{CommandInput, CommandRunner, CommandSpec, OutputMode};
 use crate::fsutil::effective_uid;
 use crate::model::{InstallPlan, PlanError, RamError, Target, validate_host_arch, validate_ram};
 use crate::plan_file::{PlanFileError, PrivatePlanFile};
+use crate::shared::resources::{MemorySnapshot, validate_live_memory};
 use std::fmt;
 use std::io;
 use std::path::Path;
@@ -36,7 +37,8 @@ pub enum LivePreflightError {
         program: &'static str,
         status: Option<i32>,
     },
-    InvalidMemoryOutput,
+    InvalidCommandOutput(&'static str),
+    MemoryBudget(String),
 }
 
 impl fmt::Display for LivePreflightError {
@@ -66,9 +68,13 @@ impl fmt::Display for LivePreflightError {
                     "Live preflight command {program} failed with status {status:?}"
                 )
             }
-            Self::InvalidMemoryOutput => {
-                f.write_str("Cannot parse total memory from free -m output")
+            Self::InvalidCommandOutput(program) => {
+                write!(
+                    f,
+                    "Invalid text output from Live preflight command {program}"
+                )
             }
+            Self::MemoryBudget(error) => f.write_str(error),
         }
     }
 }
@@ -110,24 +116,13 @@ pub fn load_and_validate_plan_with_uid<R: CommandRunner>(
     validate_host_arch(architecture)
         .map_err(|_| LivePreflightError::UnsupportedArchitecture(architecture.to_owned()))?;
 
-    let memory = run_text_command(runner, "free", ["-m"], "live-preflight-memory")?;
-    let memory_mb = parse_free_memory_mb(&memory)?;
-    validate_live_plan_with_uid(
-        plan,
-        architecture,
-        memory_mb,
-        runtime_version,
-        effective_uid,
-    )
-}
-
-pub fn parse_free_memory_mb(output: &str) -> Result<u64, LivePreflightError> {
-    output
-        .lines()
-        .nth(1)
-        .and_then(|line| line.split_whitespace().nth(1))
-        .and_then(|total| total.parse().ok())
-        .ok_or(LivePreflightError::InvalidMemoryOutput)
+    let memory = run_text_command(runner, "cat", ["/proc/meminfo"], "live-preflight-memory")?;
+    let memory = MemorySnapshot::parse(&memory)
+        .map_err(|error| LivePreflightError::MemoryBudget(error.to_string()))?;
+    let plan = validate_live_plan_facts(plan, architecture, runtime_version, effective_uid)?;
+    validate_live_memory(plan.plan(), memory, 0)
+        .map_err(|error| LivePreflightError::MemoryBudget(error.to_string()))?;
+    Ok(plan)
 }
 
 fn run_text_command<R, I, S>(
@@ -158,7 +153,7 @@ where
             status: output.status,
         });
     }
-    String::from_utf8(output.stdout).map_err(|_| LivePreflightError::InvalidMemoryOutput)
+    String::from_utf8(output.stdout).map_err(|_| LivePreflightError::InvalidCommandOutput(program))
 }
 
 pub fn validate_live_plan(
@@ -183,6 +178,25 @@ pub fn validate_live_plan_with_uid(
     runtime_version: &str,
     effective_uid: u32,
 ) -> Result<ValidatedLivePlan, LivePreflightError> {
+    let plan = validate_live_plan_facts(plan, architecture, runtime_version, effective_uid)?;
+    validate_ram(plan.plan.target, memory_mb).map_err(LivePreflightError::InsufficientRam)?;
+    Ok(plan)
+}
+
+pub(super) fn validate_live_plan_for_runtime(
+    plan: InstallPlan,
+    architecture: &str,
+    runtime_version: &str,
+) -> Result<ValidatedLivePlan, LivePreflightError> {
+    validate_live_plan_facts(plan, architecture, runtime_version, effective_uid())
+}
+
+fn validate_live_plan_facts(
+    plan: InstallPlan,
+    architecture: &str,
+    runtime_version: &str,
+    effective_uid: u32,
+) -> Result<ValidatedLivePlan, LivePreflightError> {
     plan.validate().map_err(LivePreflightError::InvalidPlan)?;
     if effective_uid != 0 {
         return Err(LivePreflightError::RootRequired);
@@ -192,7 +206,6 @@ pub fn validate_live_plan_with_uid(
     }
     validate_host_arch(architecture)
         .map_err(|_| LivePreflightError::UnsupportedArchitecture(architecture.to_owned()))?;
-    validate_ram(plan.target, memory_mb).map_err(LivePreflightError::InsufficientRam)?;
     if runtime_version != crate::RUNTIME_VERSION {
         return Err(LivePreflightError::RuntimeVersionMismatch {
             expected: crate::RUNTIME_VERSION.to_owned(),

@@ -45,7 +45,7 @@ impl std::fmt::Display for StorageError {
             Self::InvalidMountPath => f.write_str("Invalid target mount path"),
             Self::Filesystem(error) => write!(f, "Live storage filesystem error: {error}"),
             Self::CommandStart { program, error } => {
-                write!(f, "Cannot start Live storage command {program}: {error}")
+                write!(f, "Live storage command {program}: {error}")
             }
             Self::CommandFailed { program, status } => write!(
                 f,
@@ -71,10 +71,14 @@ pub(crate) fn run<R: CommandRunner>(
 ) -> Result<CommandOutput, StorageError> {
     runner
         .run(spec)
-        .map_err(|error| StorageError::CommandStart {
-            program: spec.program.to_string_lossy().into_owned(),
-            error,
-        })
+        .map_err(|error| storage_command_error(spec, error))
+}
+
+fn storage_command_error(spec: &CommandSpec, error: io::Error) -> StorageError {
+    StorageError::CommandStart {
+        program: spec.program.to_string_lossy().into_owned(),
+        error,
+    }
 }
 
 pub(crate) fn checked<R: CommandRunner>(
@@ -99,7 +103,8 @@ pub(crate) fn retry<R: CommandRunner>(
     attempts: usize,
 ) -> Result<(), StorageError> {
     for attempt in 1..=attempts {
-        let output = shell_attempt(runner, spec);
+        let output =
+            shell_attempt(runner, spec).map_err(|error| storage_command_error(spec, error))?;
         if matches!(output.status, Some(0 | 141)) {
             return Ok(());
         }
@@ -581,7 +586,8 @@ pub fn refresh_partition_table<R: CommandRunner>(
         layout.verify_device()?;
         let spec = command("partprobe", [&device], phase).stderr_mode(OutputMode::Discard);
         // Shell uses `partprobe ... || true`.
-        let _ = shell_attempt(runner, &spec);
+        let _ =
+            shell_attempt(runner, &spec).map_err(|error| storage_command_error(&spec, error))?;
         checked(runner, &command("sleep", ["1"], phase))?;
     }
     if environment.has_partx {
@@ -662,14 +668,17 @@ fn remove_device_links(directory: &Path, layout: &DiskLayout) -> Result<(), Stor
 fn ensure_mdev_started<R: CommandRunner>(runner: &mut R) -> Result<(), StorageError> {
     let spec = command("rc-service", ["-q", "mdev", "start"], "live-start-mdev")
         .stderr_mode(OutputMode::Discard);
-    let mut output = shell_attempt(runner, &spec);
+    let attempt = |runner: &mut R| {
+        shell_attempt(runner, &spec).map_err(|error| storage_command_error(&spec, error))
+    };
+    let mut output = attempt(runner)?;
     if output.status == Some(0) {
         return Ok(());
     }
     // ensure_service_started first retries immediately, then sleeps after each
     // failed retry (including the last one), matching the Alpine helper.
     for _ in 0..10 {
-        output = shell_attempt(runner, &spec);
+        output = attempt(runner)?;
         if output.status == Some(0) {
             return Ok(());
         }

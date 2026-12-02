@@ -18,6 +18,7 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Component, Path};
+use std::time::Duration;
 
 #[derive(Debug)]
 pub enum RollingError {
@@ -126,13 +127,14 @@ pub(super) fn bootstrap_arch_rootfs<R: CommandRunner>(
         root.as_os_str().to_owned(),
     ];
     args.extend(packages.iter().map(Into::into));
-    let spec = command("pacstrap", args, "arch-bootstrap-rootfs");
+    let spec =
+        command("pacstrap", args, "arch-bootstrap-rootfs").deadline(Duration::from_secs(2 * 3600));
     for attempt in 1..=5 {
         let result = run_checked(runner, &spec);
         if result.is_ok() {
             break;
         }
-        if attempt == 5 {
+        if attempt == 5 || matches!(result, Err(CommandError::Execution { .. })) {
             result?;
         }
         checked(runner, "sleep", ["5"], "arch-bootstrap-retry")?;
@@ -193,7 +195,10 @@ pub(super) fn configure_arch<R: CommandRunner>(
     let configuration = packages::configuration_for_plan(plan.plan(), Target::Arch)?;
     let mut args = vec!["pacman", "-Syu", "--noconfirm", &server, "mkinitcpio"];
     args.extend(configuration.extra_packages);
-    chroot_checked(runner, root, args, "arch-kernel-install")?;
+    run_checked(
+        runner,
+        &chroot_command(root, args, "arch-kernel-install").deadline(Duration::from_secs(2 * 3600)),
+    )?;
     // The native kernel package's hooks normally do this; the explicit rebuild
     // makes success depend on an actual, guest-portable server initramfs.
     chroot_checked(
@@ -221,24 +226,31 @@ pub(super) fn extract_gentoo<R: CommandRunner>(
     if !metadata.is_file() || metadata.len() == 0 {
         return Err(RollingError::InvalidInput("verified Gentoo stage3 file"));
     }
-    checked(
+    run_checked(
         runner,
-        "tar",
-        [
-            OsStr::new("--extract"),
-            "--xz".as_ref(),
-            "--numeric-owner".as_ref(),
-            "--same-owner".as_ref(),
-            "--xattrs".as_ref(),
-            "--xattrs-include=*.*".as_ref(),
-            "--delay-directory-restore".as_ref(),
-            "--file".as_ref(),
-            stage3.path().as_os_str(),
-            "--directory".as_ref(),
-            root.as_os_str(),
-        ],
-        "gentoo-extract-verified-stage3",
-    )
+        &command(
+            "tar",
+            [
+                OsStr::new("--extract"),
+                "--xz".as_ref(),
+                "--numeric-owner".as_ref(),
+                "--same-owner".as_ref(),
+                "--xattrs".as_ref(),
+                "--xattrs-include=*.*".as_ref(),
+                "--delay-directory-restore".as_ref(),
+                "--file".as_ref(),
+                stage3.path().as_os_str(),
+                "--directory".as_ref(),
+                root.as_os_str(),
+            ],
+            "gentoo-extract-verified-stage3",
+        )
+        .deadline(Duration::from_secs(45 * 60))
+        .env("XZ_DEFAULTS", "")
+        .env("XZ_OPT", super::install::STAGE3_XZ_OPTIONS)
+        .env("TAR_OPTIONS", ""),
+    )?;
+    Ok(())
 }
 
 /// Configure the signed no-multilib stage3 after pseudo-filesystems and resolver are
@@ -366,6 +378,7 @@ pub(super) fn configure_gentoo<R: CommandRunner>(
         ];
         args.extend(packages.into_iter().map(Into::into));
         command("chroot", args, "gentoo-signed-packages-and-kernel")
+            .deadline(Duration::from_secs(24 * 3600))
     })?;
     chroot_checked(
         runner,

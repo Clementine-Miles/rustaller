@@ -78,7 +78,9 @@ impl KeygenOptions {
             args.extend(["-b".into(), self.rsa_bits.to_string()]);
         }
         args.extend(["-C".into(), self.comment.clone(), "-f".into()]);
-        let mut spec = CommandSpec::new("ssh-keygen", args).phase("host-ssh-keygen");
+        let mut spec = CommandSpec::new("ssh-keygen", args)
+            .phase("host-ssh-keygen")
+            .foreground_terminal();
         spec.args.push(output.as_os_str().to_owned());
         spec
     }

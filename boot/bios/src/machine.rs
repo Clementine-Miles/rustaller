@@ -5,6 +5,7 @@ use core::{
     ptr, slice,
     sync::atomic::{AtomicUsize, Ordering},
 };
+use rustaller_boot_core::BIOS_LOAD_LIMIT;
 global_asm!(include_str!("entry.S"), options(att_syntax));
 unsafe extern "C" {
     pub fn read_sectors(low: u32, high: u32, count: u32) -> u32;
@@ -57,7 +58,7 @@ pub struct Region {
 }
 impl Region {
     fn end(self) -> u64 {
-        self.start.saturating_add(self.size)
+        self.start + self.size
     }
 }
 pub fn map(count: u32) -> Result<&'static [Region]> {
@@ -65,7 +66,14 @@ pub fn map(count: u32) -> Result<&'static [Region]> {
         return Err("invalid E820 map");
     }
     // entry.S obtained exactly count consecutive packed 20-byte BIOS records.
-    Ok(unsafe { slice::from_raw_parts(0x5000 as *const Region, count as usize) })
+    let regions = unsafe { slice::from_raw_parts(0x5000 as *const Region, count as usize) };
+    if regions
+        .iter()
+        .any(|r| r.start.checked_add(r.size).is_none())
+    {
+        return Err("overflowing E820 memory region");
+    }
+    Ok(regions)
 }
 // Pick the highest aligned gap in usable memory below limit. Reserved E820
 // entries take precedence even when a firmware supplies overlapping records.
@@ -73,13 +81,17 @@ pub fn allocate(
     map: &[Region],
     size: u32,
     align: u32,
+    minimum: u64,
     limit: u64,
     used: &[(u32, u32)],
 ) -> Result<u32> {
+    if size == 0 || !align.is_power_of_two() {
+        return Err("invalid physical allocation request");
+    }
     let mut best = 0;
     for &r in map.iter().filter(|r| r.kind == 1) {
-        let low = r.start.max(1024 * 1024);
-        let mut high = r.end().min(limit).min(0xfffff000);
+        let low = r.start.max(minimum);
+        let mut high = r.end().min(limit).min(BIOS_LOAD_LIMIT);
         while let Some(start) = high
             .checked_sub(u64::from(size))
             .map(|v| v & !(u64::from(align) - 1))
@@ -90,7 +102,7 @@ pub fn allocate(
             let end = start + u64::from(size);
             let overlap = map
                 .iter()
-                .filter(|r| r.kind != 1)
+                .filter(|r| r.kind != 1 && r.size != 0)
                 .map(|r| (r.start, r.end()))
                 .chain(
                     used.iter()

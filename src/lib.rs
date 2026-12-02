@@ -26,6 +26,7 @@ pub mod postinstall;
 pub mod shared {
     pub mod configure;
     pub mod network;
+    pub mod resources;
     pub mod storage;
     pub mod swapfile;
 }
@@ -43,6 +44,7 @@ pub const RUNTIME_VERSION: &str = "RUSTALLER-CONFIG-20261125-12";
 pub const PACKAGE_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub mod worker {
     pub mod args;
+    pub(crate) mod devices;
     pub mod firstboot;
     pub mod initrd_network;
     pub mod install;

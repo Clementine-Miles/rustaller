@@ -76,6 +76,18 @@ An inherited IPv4 uplink with no observed IPv6 service can continue through
 Live. The intended automatic IPv6 policy remains in the target configuration.
 Explicit IPv6 or an inherited active IPv6 path must pass Live verification.
 
+Alpine Live uses a bounded BusyBox DHCP acquisition during initramfs boot.
+After the root switch, OpenRC supervises one foreground client for each
+requested DHCP family on each MAC. The clients continue renewal and rebinding
+during installation and recovery. The lease hook updates only its own addresses
+and routes. Inherited IPv4 links acquire a default only when the source recorded
+one for that MAC. Explicit DHCPv4 can accept the offered default. The kernel
+handles IPv6 RA and SLAAC independently. DHCPv6 provides address and DNS data.
+Automatic Live DNS uses valid DHCP resolvers with the source resolver as a
+fallback. RA-only Live networking uses the source resolver or explicit DNS.
+DHCP events preserve explicit resolver settings. DHCP service diagnostics are
+available in `/var/log/rustaller-network.log` in Live.
+
 Systemd targets use networkd files matching MAC addresses, so interface renaming
 does not affect matching. Static default gateways use on-link routing for provider
 /32 and /128 layouts. DHCP/RA lease addresses and gateways are not pinned as static
@@ -84,8 +96,11 @@ boot routes. DHCPv6 without RA uses `WithoutRA=solicit`.
 Alpine uses ifupdown-ng and dhcpcd. The renderer explicitly selects client address
 families, RA and SLAAC; RA-only operation retains automatic DNS, and DHCPv6 without
 RA requests IA_NA. Additional static addresses/default routes use bounded native
-`ip` hooks. Its one-shot Rust first-boot repair follows MAC identity when interface
-names change. IPv6 disable suppresses IPv6 addresses, routes, DHCPv6, RA and
+`ip` hooks. Its one-shot Rust first-boot repair waits up to 15 seconds for the
+planned MACs and rewrites their interface names before native networking starts.
+Administratively down links and links without carrier can be configured. A
+failed repair retains the service and MAC metadata for recovery or the next boot.
+IPv6 disable suppresses IPv6 addresses, routes, DHCPv6, RA and
 link-local target configuration; at least one supported IPv4 path is required.
 
 ## DNS
@@ -159,8 +174,9 @@ command is invoked. No requested timezone means no timezone overwrite.
 
 [Installation](INSTALLATION.md) lists the required kernel for each target. Arch
 requires the authenticated CachyOS server kernel. The compatible repository is
-selected from the ISA visible to the guest. The native first-boot full upgrade
-maintains the same kernel package and refreshes initramfs and boot files.
+selected from the ISA visible to the guest. The optional maintenance service
+uses the native full upgrade and refreshes the same kernel family, initramfs
+and boot files when explicitly started.
 Native package/service policy preserves SSH, DNS, CA roots, modules, boot files,
 licenses and package databases. The Minimal profile trims documentation and
 cache unless explicitly retained.
@@ -195,8 +211,10 @@ helper and filesystem settings.
 Rustaller boots Linux from the FAT volume on BIOS and UEFI. The versioned
 TOML, timeout, serial settings, kernel arguments and recovery procedure are
 described in [BOOT.md](BOOT.md). Set `--root-size-mib` to leave free space
-after root. Its default fills the remaining disk. The TUI can copy sizes from
-a directly mounted root and FAT boot partition on the selected disk.
+after root. Its default fills the remaining disk. The estimator checks the
+selected root and FAT32 sizes before erasure, including the planned packages,
+swapfile and boot generations. The TUI can copy sizes from a directly mounted
+root and FAT boot partition on the selected disk. [Storage requirements](INSTALLATION.md#installation-footprint)
 
 | Target | Native update integration |
 | --- | --- |

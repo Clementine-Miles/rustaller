@@ -1,6 +1,9 @@
 use alloc::{format, vec::Vec};
 use core::time::Duration;
-use rustaller_boot_core::{CONFIG_PATH, Config, Entry, MAX_CONFIG_BYTES};
+use rustaller_boot_core::{
+    BOOT_MENU_KEYS, CONFIG_PATH, Config, Entry, InitrdLayout, KERNEL_HEADER_BYTES, KernelMode,
+    MAX_CONFIG_BYTES, RECOVERY_CONFIG_PATH, verify_linux_kernel,
+};
 use uefi::{
     CString16, Handle, Result, Status, boot, cstr16, entry, println,
     proto::{
@@ -55,7 +58,7 @@ fn run() -> Result<()> {
             CONFIG_PATH,
             e.status()
         );
-        read_config(&mut root, "/rustaller/boot.toml.previous")
+        read_config(&mut root, RECOVERY_CONFIG_PATH)
     })?;
     let mut serial = serial_console(&config);
     let entry = select(&config, &mut serial);
@@ -103,50 +106,53 @@ fn attempt(
     );
     let kernel_path = filename(&entry.kernel)?;
     let mut kernel = open(root, &kernel_path)?;
-    let mut header = [0u8; 4096];
+    let kernel_size = file_size(&mut kernel)?;
+    let mut header = [0u8; KERNEL_HEADER_BYTES];
     read_exact(&mut kernel, &mut header)?;
-    if !rustaller_boot_core::valid_efi_stub(&header) {
-        return Err(Status::UNSUPPORTED.into());
-    }
+    let cmdline = config.cmdline().map_err(|_| Status::INVALID_PARAMETER)?;
+    verify_linux_kernel(&header, kernel_size, KernelMode::Efi, cmdline.len()).map_err(|e| {
+        report(serial, e.message());
+        Status::UNSUPPORTED
+    })?;
     drop(kernel);
-    let mut stream = Vec::new();
-    for source in &entry.initrds {
-        // Align the next cpio header after any early uncompressed microcode archives.
-        let len = stream.len().next_multiple_of(4);
-        stream.resize(len, 0);
-        append_file(root, source, &mut stream, 512 * 1024 * 1024)?;
-    }
-    let options = CString16::try_from(
-        config
-            .cmdline()
-            .map_err(|_| Status::INVALID_PARAMETER)?
-            .as_str(),
-    )
-    .map_err(|_| Status::INVALID_PARAMETER)?;
+    let stream = read_initrd(root, entry, serial)?;
+    let options = CString16::try_from(cmdline.as_str()).map_err(|_| Status::INVALID_PARAMETER)?;
     crate::initrd::with_provider(stream, || {
         let child = load_kernel(parent, &kernel_path)?;
+        let mut options_installed = false;
         let result = (|| {
             let mut image = boot::open_protocol_exclusive::<LoadedImage>(child)?;
             // The NUL-terminated UTF-16 buffer lives until StartImage returns.
             unsafe {
                 image.set_load_options(options.as_ptr().cast(), options.num_bytes() as u32);
             }
+            options_installed = true;
             drop(image);
             // Release the firmware serial device before control leaves the loader.
             serial.take();
             *started = true;
             boot::start_image(child)
         })();
-        // StartImage normally unloads a returning application. Clear any
-        // remaining handle before its borrowed load options go out of scope.
-        if let Ok(mut image) = boot::open_protocol_exclusive::<LoadedImage>(child) {
-            unsafe {
-                image.set_load_options(core::ptr::null(), 0);
+        // StartImage normally unloads a returning application. If firmware
+        // kept the handle and refuses to unload it, clear the borrowed pointer
+        // or retain its backing allocation when the protocol cannot be opened.
+        let cleanup = match boot::unload_image(child) {
+            Ok(()) => Ok(()),
+            Err(e) if *started && e.status() == Status::INVALID_PARAMETER => Ok(()),
+            Err(e) => {
+                if options_installed {
+                    match boot::open_protocol_exclusive::<LoadedImage>(child) {
+                        Ok(mut image) => unsafe {
+                            image.set_load_options(core::ptr::null(), 0);
+                        },
+                        Err(_) => core::mem::forget(options),
+                    }
+                }
+                println!("Unable to unload kernel image: {}", e.status());
+                Err(e)
             }
-            drop(image);
-            boot::unload_image(child)?;
-        }
-        result
+        };
+        result.and(cleanup)
     })
 }
 
@@ -159,8 +165,13 @@ fn report(console: &mut Option<boot::ScopedProtocol<Serial>>, text: &str) {
 }
 
 fn read_config(root: &mut Directory, path: &str) -> Result<Config> {
-    let mut text = Vec::new();
-    append_file(root, path, &mut text, MAX_CONFIG_BYTES)?;
+    let mut file = open(root, &filename(path)?)?;
+    let size = file_size(&mut file)?;
+    if size == 0 || size > MAX_CONFIG_BYTES as u64 {
+        return Err(Status::BAD_BUFFER_SIZE.into());
+    }
+    let mut text = zeroed(size as usize)?;
+    read_exact(&mut file, &mut text)?;
     Config::parse(core::str::from_utf8(&text).map_err(|_| Status::INVALID_PARAMETER)?).map_err(
         |e| {
             println!("{}", e);
@@ -175,6 +186,15 @@ fn load_kernel(parent: Handle, filename: &CString16) -> Result<Handle> {
         .ok_or(Status::NOT_FOUND)?;
     let prefix = boot::open_protocol_exclusive::<DevicePath>(device)?;
     let mut bytes = Vec::new();
+    let capacity = prefix
+        .as_bytes()
+        .len()
+        .checked_add(filename.num_bytes())
+        .and_then(|n| n.checked_add(4))
+        .ok_or(Status::BAD_BUFFER_SIZE)?;
+    bytes
+        .try_reserve_exact(capacity)
+        .map_err(|_| Status::OUT_OF_RESOURCES)?;
     let mut builder = DevicePathBuilder::with_vec(&mut bytes);
     for node in prefix.node_iter() {
         builder = builder.push(&node).map_err(|_| Status::BAD_BUFFER_SIZE)?;
@@ -215,17 +235,52 @@ fn read_exact(file: &mut RegularFile, mut buf: &mut [u8]) -> Result<()> {
     }
     Ok(())
 }
-fn append_file(root: &mut Directory, path: &str, out: &mut Vec<u8>, limit: usize) -> Result<()> {
-    let mut file = open(root, &filename(path)?)?;
-    let size = file.get_boxed_info::<FileInfo>()?.file_size();
-    let start = out.len();
-    if size == 0 || size > (limit - start) as u64 {
-        return Err(Status::BAD_BUFFER_SIZE.into());
-    }
-    out.try_reserve_exact(size as usize)
+fn file_size(file: &mut RegularFile) -> Result<u64> {
+    #[repr(align(8))]
+    struct InfoBuffer([u8; 640]); // EFI_FILE_INFO plus one full FAT filename.
+    let mut buffer = InfoBuffer([0; 640]);
+    Ok(file
+        .get_info::<FileInfo>(&mut buffer.0)
+        .map_err(|e| e.status())?
+        .file_size())
+}
+
+fn zeroed(size: usize) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(size)
         .map_err(|_| Status::OUT_OF_RESOURCES)?;
-    out.resize(start + size as usize, 0);
-    read_exact(&mut file, &mut out[start..])
+    bytes.resize(size, 0);
+    Ok(bytes)
+}
+
+fn read_initrd(
+    root: &mut Directory,
+    entry: &Entry,
+    serial: &mut Option<boot::ScopedProtocol<Serial>>,
+) -> Result<Vec<u8>> {
+    let mut files = Vec::new();
+    files
+        .try_reserve_exact(entry.initrds.len())
+        .map_err(|_| Status::OUT_OF_RESOURCES)?;
+    let mut layout = InitrdLayout::default();
+    for path in &entry.initrds {
+        let mut file = open(root, &filename(path)?)?;
+        let range = layout.append(file_size(&mut file)?).map_err(|e| {
+            report(serial, e.message());
+            Status::BAD_BUFFER_SIZE
+        })?;
+        files.push((file, range));
+    }
+    // Allocate once after validating every component; padding is already zero.
+    let mut stream = zeroed(layout.size() as usize)?;
+    for (mut file, range) in files {
+        read_exact(
+            &mut file,
+            &mut stream[range.start as usize..range.end as usize],
+        )?;
+    }
+    Ok(stream)
 }
 
 fn serial_console(cfg: &Config) -> Option<boot::ScopedProtocol<Serial>> {
@@ -246,8 +301,7 @@ fn serial_console(cfg: &Config) -> Option<boot::ScopedProtocol<Serial>> {
 }
 
 fn select<'a>(cfg: &'a Config, serial: &mut Option<boot::ScopedProtocol<Serial>>) -> &'a Entry {
-    let keys = b"123456789abcdefg";
-    for (entry, key) in cfg.entries.iter().zip(keys) {
+    for (entry, key) in cfg.entries.iter().zip(BOOT_MENU_KEYS) {
         let line = format!(
             "[{}] {} {}{}\r\n",
             *key as char,
@@ -284,7 +338,7 @@ fn select<'a>(cfg: &'a Config, serial: &mut Option<boot::ScopedProtocol<Serial>>
             if key == 13 {
                 break;
             }
-            if let Some(entry) = keys
+            if let Some(entry) = BOOT_MENU_KEYS
                 .iter()
                 .position(|b| *b == key)
                 .and_then(|i| cfg.entries.get(i))

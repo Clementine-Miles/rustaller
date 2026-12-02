@@ -1,5 +1,6 @@
 use crate::command::{CommandInput, CommandRunner, CommandSpec, OutputMode};
 use crate::model::{BootMode, Target, validate_host_arch, validate_ram};
+use crate::shared::resources::{kernel_visible_floor_mib, meminfo_bytes};
 use std::fmt;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -53,7 +54,7 @@ impl fmt::Display for PreflightError {
                 available_mb,
             } => write!(
                 f,
-                "Could not install {target}: RAM < {required_mb} MB (detected {available_mb} MB)."
+                "Could not install {target}: requires {required_mb} MiB of RAM (detected {available_mb} MiB)."
             ),
         }
     }
@@ -126,20 +127,31 @@ pub fn collect_host_facts<R: CommandRunner>(
 
     let meminfo = fs::read_to_string("/proc/meminfo")
         .map_err(|_| PreflightError::ProcUnavailable("/proc/meminfo"))?;
-    let memory_mb = if target.minimum_ram_mb() == 0 {
-        None
-    } else {
-        Some(detect_ram_mb(runner, &meminfo).ok_or(PreflightError::MemoryUndetected)?)
-    };
-    let facts = HostFacts {
+    let mut facts = HostFacts {
         os,
         architecture,
         effective_uid: uid,
         root_fs_type,
         in_container,
-        memory_mb,
+        memory_mb: None,
     };
-    validate_host(&facts, target)?;
+    if target.minimum_ram_mb() == 0 {
+        validate_host(&facts, target)?;
+    } else if let Some(reported) = detect_installed_ram_mb(runner) {
+        facts.memory_mb = Some(reported);
+        validate_host(&facts, target)?;
+    } else {
+        let visible = parse_memtotal_fallback(&meminfo).ok_or(PreflightError::MemoryUndetected)?;
+        let required = kernel_visible_floor_mib(target);
+        if visible < required {
+            return Err(PreflightError::InsufficientRam {
+                target,
+                required_mb: required,
+                available_mb: visible,
+            });
+        }
+        facts.memory_mb = Some(visible);
+    }
     Ok(facts)
 }
 
@@ -292,6 +304,10 @@ fn command_available(name: &str) -> bool {
 }
 
 pub fn detect_ram_mb<R: CommandRunner>(runner: &mut R, proc_meminfo: &str) -> Option<u64> {
+    detect_installed_ram_mb(runner).or_else(|| parse_memtotal_fallback(proc_meminfo))
+}
+
+fn detect_installed_ram_mb<R: CommandRunner>(runner: &mut R) -> Option<u64> {
     if let Some(output) = capture(runner, "lsmem", &["-b"])
         && let Ok(text) = String::from_utf8(output)
         && let Some(memory) = parse_lsmem_memory(&text)
@@ -310,7 +326,7 @@ pub fn detect_ram_mb<R: CommandRunner>(runner: &mut R, proc_meminfo: &str) -> Op
     {
         return Some(memory);
     }
-    parse_memtotal_fallback(proc_meminfo)
+    None
 }
 
 fn capture<R: CommandRunner>(runner: &mut R, program: &str, args: &[&str]) -> Option<Vec<u8>> {
@@ -398,14 +414,8 @@ pub fn parse_lshw_memory(output: &str) -> Option<u64> {
 }
 
 pub fn parse_memtotal_fallback(proc_meminfo: &str) -> Option<u64> {
-    let kb = proc_meminfo
-        .lines()
-        .find(|line| line.starts_with("MemTotal:"))?
-        .split_whitespace()
-        .nth(1)?
-        .parse::<u64>()
-        .ok()?;
-    (kb / 1024).checked_add(68)
+    let bytes = meminfo_bytes(proc_meminfo, "MemTotal:")?;
+    (bytes > 0).then_some(bytes / (1024 * 1024))
 }
 
 // Read-only policy checks for the native kexec handoff.

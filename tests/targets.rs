@@ -83,7 +83,10 @@ mod debian {
         let mut runner = MockRunner::new(success_outputs(3));
         install_apt_packages(&mut runner, &scratch.0, &packages).unwrap();
         assert_eq!(runner.calls().len(), 3);
-        assert_eq!(runner.calls()[0].args[1..], ["apt-get", "update"]);
+        assert_eq!(
+            runner.calls()[0].args[1..],
+            ["apt-get", "update", "-o", "APT::Update::Error-Mode=any"]
+        );
         assert_eq!(
             runner.calls()[1].args[1..4],
             ["apt-get", "--simulate", "install"]
@@ -91,6 +94,13 @@ mod debian {
         assert_eq!(
             runner.calls()[2].args[1..5],
             ["apt-get", "install", "-y", "--no-install-recommends"]
+        );
+        assert_eq!(
+            runner.calls()[1].args[5..],
+            packages
+                .iter()
+                .map(std::ffi::OsString::from)
+                .collect::<Vec<_>>()
         );
         assert_eq!(runner.calls()[2].args[5], "ca-certificates");
         assert_eq!(
@@ -151,7 +161,10 @@ mod debian {
 
         assert_eq!(runner.calls().len(), 2);
         assert_eq!(runner.calls()[0].program, "apk");
-        assert_eq!(runner.calls()[0].args, ["add", "debootstrap"]);
+        assert_eq!(
+            runner.calls()[0].args,
+            ["add", "debootstrap", "debian-archive-keyring"]
+        );
         assert_eq!(runner.calls()[1].program, "debootstrap");
         assert_eq!(
             runner.calls()[1]
@@ -163,6 +176,8 @@ mod debian {
                 "--arch=amd64",
                 "--variant=minbase",
                 "--include=ca-certificates",
+                "--force-check-gpg",
+                "--keyring=/usr/share/keyrings/debian-archive-keyring.gpg",
                 "bookworm",
                 scratch.0.to_str().unwrap(),
                 "https://deb.debian.org/debian"
@@ -340,59 +355,6 @@ mod target_config {
     }
 
     #[test]
-    fn all_installed_kernels_need_filesystem_and_guest_storage_drivers() {
-        use crate::support::Scratch;
-        use std::fs;
-        let scratch = Scratch::new("kernel-drivers");
-        for release in ["6.18-test", "6.19-test"] {
-            let path = scratch.0.join("lib/modules").join(release);
-            fs::create_dir_all(&path).unwrap();
-            fs::write(path.join("modules.dep"), "").unwrap();
-            fs::write(path.join("modules.builtin"), "kernel/fs/ext4/ext4.ko\nkernel/fs/fat/vfat.ko\nkernel/drivers/block/virtio_blk.ko\n").unwrap();
-        }
-        packages::verify_boot_driver_support(&scratch.0, "ext4", "/dev/vd-rustaller-test", &[])
-            .unwrap();
-        assert!(
-            packages::verify_boot_driver_support(&scratch.0, "xfs", "/dev/vd-rustaller-test", &[])
-                .is_err()
-        );
-        fs::write(
-            scratch.0.join("lib/modules/6.19-test/modules.builtin"),
-            "kernel/fs/ext4/ext4.ko\nkernel/fs/fat/vfat.ko\n",
-        )
-        .unwrap();
-        assert!(
-            packages::verify_boot_driver_support(&scratch.0, "ext4", "/dev/vd-rustaller-test", &[])
-                .is_err()
-        );
-        fs::write(
-            scratch.0.join("lib/modules/6.19-test/modules.dep"),
-            "kernel/drivers/block/virtio_blk.ko.zst:\n",
-        )
-        .unwrap();
-        assert!(
-            packages::verify_boot_driver_support(&scratch.0, "ext4", "/dev/vd-rustaller-test", &[])
-                .is_err()
-        );
-        let module = scratch
-            .0
-            .join("lib/modules/6.19-test/kernel/drivers/block/virtio_blk.ko.zst");
-        fs::create_dir_all(module.parent().unwrap()).unwrap();
-        fs::write(&module, "module").unwrap();
-        packages::verify_boot_driver_support(&scratch.0, "ext4", "/dev/vd-rustaller-test", &[])
-            .unwrap();
-        fs::write(
-            scratch.0.join("lib/modules/6.19-test/modules.dep"),
-            "../escape.ko:\n",
-        )
-        .unwrap();
-        assert!(
-            packages::verify_boot_driver_support(&scratch.0, "ext4", "/dev/vd-rustaller-test", &[])
-                .is_err()
-        );
-    }
-
-    #[test]
     fn gentoo_keeps_openrc_network_and_binary_kernel_and_selected_filesystem_tools() {
         let firmware = vec!["sys-kernel/linux-firmware".to_owned()];
         let mut plan = InstallPlan::new(Target::Gentoo);
@@ -489,6 +451,15 @@ mod cachyos {
         let root = root();
         let worker = format!("fake-test-ELF {}", rustaller::RUNTIME_VERSION);
         cachyos::install_firstboot_update_with_worker(&root.0, worker.as_bytes()).unwrap();
+        let unit = root.read("etc/systemd/system/rustaller-cachyos-update.service");
+        assert!(unit.contains("TimeoutStartSec=45min"));
+        assert!(!unit.contains("Restart="));
+        assert!(
+            !root
+                .0
+                .join("etc/systemd/system/multi-user.target.wants/rustaller-cachyos-update.service")
+                .exists()
+        );
         let ok = || CommandOutput::new(Some(0), vec![], vec![]);
         let mut runner = MockRunner::new([ok(), CommandOutput::new(Some(1), vec![], vec![])]);
         assert!(cachyos::run_firstboot_update(&mut runner, &root.0).is_err());
@@ -532,6 +503,10 @@ mod cachyos {
             ok(),
         ]);
         cachyos::run_firstboot_update(&mut retry, &root.0).unwrap();
+        assert_eq!(
+            retry.calls()[2].args[1..],
+            ["mkinitcpio", "-P", "-S", "autodetect"]
+        );
         assert_eq!(
             retry
                 .calls()

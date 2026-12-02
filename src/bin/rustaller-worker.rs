@@ -41,6 +41,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         WorkerAction::InitrdNetwork => {
             rustaller::worker::initrd_network::run_from_files(&mut runner)?;
         }
+        WorkerAction::LiveDhcpClient { family, mac } => {
+            rustaller::worker::initrd_network::run_dhcp_interface(&mut runner, &family, &mac)?;
+        }
+        WorkerAction::LiveDhcpEvent { family, event } => {
+            rustaller::worker::initrd_network::run_dhcp_event(&mut runner, &family, &event)?;
+        }
     }
     Ok(())
 }

@@ -2,13 +2,31 @@ mod support;
 use rustaller::codec::decode_plan;
 use rustaller::host::initrd::{
     InitrdError, inject_network_bootstrap, install_worker_and_plan, repack_initrd,
-    stage_alpine_initrd, unpack_initrd,
+    stage_alpine_initrd, stage_dhcp_handoff, unpack_initrd,
 };
 use rustaller::model::{InstallPlan, Target};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
 use crate::support::Scratch;
+
+#[test]
+fn dhcp_handoff_patches_the_diskless_switch_root_once() {
+    let scratch = Scratch::new("initrd-live-dhcp-handoff");
+    scratch.write(
+        "init",
+        "#!/bin/sh\n# setup bootchart for switch_root\nexec switch_root\n",
+    );
+    stage_dhcp_handoff(&scratch.0).unwrap();
+    let patched = scratch.read("init");
+    assert!(patched.contains("$sysroot/configs/live-leases/${lease##*/}.bootstrap"));
+    assert!(patched.find("cp -p").unwrap() < patched.find("exec switch_root").unwrap());
+    assert_eq!(
+        stage_dhcp_handoff(&scratch.0),
+        Err(InitrdError::AlreadyPatched)
+    );
+    assert_eq!(scratch.read("init"), patched);
+}
 
 fn automatic_plan() -> InstallPlan {
     let mut plan = InstallPlan::new(Target::Alpine);
@@ -66,8 +84,14 @@ fn initrd_unpack_reports_the_extractor_status() {
         rustaller::command::CommandOutput::new(Some(141), Vec::new(), Vec::new()),
         rustaller::command::CommandOutput::new(Some(0), Vec::new(), Vec::new()),
     ]);
-    assert!(unpack_initrd(&mut runner, &archive, &staging).is_ok());
-    assert!(staging.is_dir());
+    assert_eq!(
+        unpack_initrd(&mut runner, &archive, &staging),
+        Err(InitrdError::CommandFailed {
+            program: "zcat".into(),
+            status: Some(141)
+        })
+    );
+    assert!(!staging.exists());
 }
 
 #[test]
@@ -97,6 +121,10 @@ fn repacks_initrd_with_native_archive_tools_and_atomic_output() {
     ]);
     repack_initrd(&mut runner, &staging, &archive).unwrap();
     assert_eq!(fs::read(&archive).unwrap(), b"gzip-output");
+    assert_eq!(
+        fs::metadata(&archive).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
     assert_eq!(runner.calls()[0].program, "find");
     assert_eq!(runner.calls()[0].args, ["."]);
     assert_eq!(runner.calls()[1].program, "cpio");
@@ -123,8 +151,8 @@ fn failed_repack_preserves_the_previous_initrd_archive() {
     fs::write(&archive, b"previous archive").unwrap();
     let mut runner = rustaller::command::MockRunner::new([
         rustaller::command::CommandOutput::new(Some(0), Vec::new(), Vec::new()),
-        rustaller::command::CommandOutput::new(Some(0), Vec::new(), Vec::new()),
-        rustaller::command::CommandOutput::new(Some(1), b"partial output".to_vec(), Vec::new()),
+        rustaller::command::CommandOutput::new(Some(1), Vec::new(), Vec::new()),
+        rustaller::command::CommandOutput::new(Some(0), b"partial output".to_vec(), Vec::new()),
     ]);
     assert!(repack_initrd(&mut runner, &staging, &archive).is_err());
     assert_eq!(fs::read(&archive).unwrap(), b"previous archive");

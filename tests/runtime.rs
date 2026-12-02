@@ -1,12 +1,14 @@
 mod support;
 mod command {
     use rustaller::command::{
-        CommandError, CommandInput, CommandOutput, CommandRunner, CommandSpec, MockRunner,
-        OutputMode, SwapSafeRunner, SystemRunner, run_checked,
+        Cancellation, CommandError, CommandInput, CommandOutput, CommandRunner, CommandSpec,
+        ExecutionFailure, MockRunner, OutputMode, SwapSafeRunner, SystemRunner, run_checked,
+        run_pipeline_checked,
     };
 
     use std::path::{Path, PathBuf};
     use std::process::Command;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn streamed_output_inherits_the_parent_while_capture_stays_private() {
@@ -81,6 +83,71 @@ mod command {
         assert_eq!(output.status, Some(0));
         assert!(output.stdout.is_empty());
         assert!(output.stderr.is_empty());
+    }
+
+    #[test]
+    fn ordinary_commands_distinguish_deadline_idle_cancel_and_output_limit() {
+        let command = CommandSpec::new("sleep", ["30"]).stdout_mode(OutputMode::Capture);
+        let started = std::sync::OnceLock::new();
+        let cancellation = Cancellation::new(move || {
+            Ok(started.get_or_init(Instant::now).elapsed() >= Duration::from_millis(40))
+        });
+        let cases = [
+            (
+                command.clone().deadline(Duration::from_millis(40)),
+                ExecutionFailure::Deadline,
+            ),
+            (
+                command.clone().idle_timeout(Duration::from_millis(40)),
+                ExecutionFailure::IdleTimeout,
+            ),
+            (
+                command.cancel_with(&cancellation),
+                ExecutionFailure::Cancelled,
+            ),
+            (
+                CommandSpec::new("head", ["-c", "65536", "/dev/zero"])
+                    .stdout_mode(OutputMode::Capture)
+                    .capture_limit(1024),
+                ExecutionFailure::CaptureLimit { bytes: 1024 },
+            ),
+        ];
+        for (command, expected) in cases {
+            let error = run_checked(&mut SystemRunner, &command).unwrap_err();
+            let CommandError::Execution { error, .. } = error else {
+                panic!("unexpected command error: {error}");
+            };
+            assert_eq!(error.get_ref().unwrap().downcast_ref(), Some(&expected));
+        }
+    }
+
+    #[test]
+    fn a_descendant_cannot_keep_a_finished_pipeline_stage_open() {
+        let started = Instant::now();
+        let first = CommandSpec::new("sh", ["-c", "sleep 30 & printf ready"]);
+        let last = CommandSpec::new("cat", [] as [&str; 0])
+            .deadline(Duration::from_secs(3))
+            .stdout_mode(OutputMode::Capture);
+        let output = run_pipeline_checked(&mut SystemRunner, &[first, last]).unwrap();
+        assert_eq!(output.stdout, b"ready");
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn pipeline_streams_into_an_open_file_without_capturing_its_bytes() {
+        let scratch = Scratch::new("pipeline-file");
+        let path = scratch.0.join("output");
+        let file = std::fs::File::create(&path).unwrap();
+        let specs = [
+            CommandSpec::new("head", ["-c", "65536", "/dev/zero"]),
+            CommandSpec::new("cat", [] as [&str; 0])
+                .capture_limit(128)
+                .stdout_file(&file)
+                .unwrap(),
+        ];
+        let output = run_pipeline_checked(&mut SystemRunner, &specs).unwrap();
+        assert!(output.stdout.is_empty());
+        assert_eq!(file.metadata().unwrap().len(), 65536);
     }
 
     #[test]

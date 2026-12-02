@@ -18,15 +18,18 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use super::rolling;
 pub const TTY_COMMAND_LINE: &str = "console=ttyS0,115200n8 console=tty0";
 const GENTOO_RELEASE_PRIMARY: &str = "13EBBDBEDE7A12775DFDB1BABB572E0E2D182910";
 const GENTOO_KEYS: &str = "https://qa-reports.gentoo.org/output/service-keys.gpg";
+pub(super) const STAGE3_XZ_OPTIONS: &str = "--memlimit-decompress=128MiB --threads=1";
 
 #[derive(Debug)]
 pub enum InstallError {
     Boot(String),
+    Drivers(String),
     Invalid(&'static str),
     Filesystem(io::Error),
     Command(CommandError),
@@ -36,12 +39,14 @@ pub enum InstallError {
     Cachyos(super::cachyos::CachyosError),
     Firstboot(crate::worker::firstboot::FirstbootError),
     Swap(crate::shared::swapfile::SwapfileError),
+    Resources(crate::shared::resources::ResourceError),
     Plan(crate::model::PlanError),
 }
 impl std::fmt::Display for InstallError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Boot(error) => write!(f, "Target boot setup failed: {error}"),
+            Self::Drivers(error) => write!(f, "Target kernel driver validation failed: {error}"),
             Self::Invalid(reason) => write!(f, "Target installation cannot continue: {reason}"),
             Self::Filesystem(e) => write!(f, "Target installation filesystem error: {e}"),
             Self::Command(e) => e.fmt(f),
@@ -51,6 +56,7 @@ impl std::fmt::Display for InstallError {
             Self::Cachyos(e) => e.fmt(f),
             Self::Firstboot(e) => e.fmt(f),
             Self::Swap(e) => e.fmt(f),
+            Self::Resources(e) => e.fmt(f),
             Self::Plan(e) => e.fmt(f),
         }
     }
@@ -96,6 +102,11 @@ impl From<crate::shared::swapfile::SwapfileError> for InstallError {
         Self::Swap(e)
     }
 }
+impl From<crate::shared::resources::ResourceError> for InstallError {
+    fn from(error: crate::shared::resources::ResourceError) -> Self {
+        Self::Resources(error)
+    }
+}
 impl From<crate::model::PlanError> for InstallError {
     fn from(e: crate::model::PlanError) -> Self {
         Self::Plan(e)
@@ -106,16 +117,27 @@ impl From<crate::model::PlanError> for InstallError {
 /// against the pinned release primary, payload SHA512 and selected size.
 pub struct VerifiedStage3 {
     path: PathBuf,
+    tar_bytes: u64,
 }
 impl VerifiedStage3 {
     pub fn path(&self) -> &Path {
         &self.path
     }
 }
+impl Drop for VerifiedStage3 {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
 pub struct PreparedAssets {
     pub(crate) stage3: Option<VerifiedStage3>,
     pub(crate) frp: Option<FrpPayload>,
     work: PathBuf,
+}
+impl PreparedAssets {
+    pub(crate) fn gentoo_tar_bytes(&self) -> Option<u64> {
+        self.stage3.as_ref().map(|stage3| stage3.tar_bytes)
+    }
 }
 pub(crate) struct FrpPayload {
     binary: Vec<u8>,
@@ -186,11 +208,59 @@ pub fn prepare<R: CommandRunner>(
         [filesystem],
         "live-root-filesystem-support",
     )?;
-    if plan.plan().target == Target::Arch && plan.plan().hold != Some(1) {
-        super::cachyos::prepare_assets(runner, work)?;
-    }
     if plan.plan().hold != Some(1) {
         super::boot::prepare(manifest.boot_mode, work).map_err(InstallError::Boot)?;
+        match plan.plan().target {
+            Target::Alpine => {
+                let profile = super::packages::package_plan(plan.plan(), manifest.boot_mode, &[])?;
+                let probe = work.join("alpine-package-check");
+                fs::create_dir(&probe)?;
+                let result = (|| {
+                    copy_apk_keys(&probe)?;
+                    write_target(&probe, "etc/apk/repositories", repos.as_bytes(), 0o644)?;
+                    // APK simulation does not create the database even with
+                    // --initdb. Give it an empty world and installed index.
+                    write_target(&probe, "etc/apk/world", b"", 0o644)?;
+                    write_target(&probe, "lib/apk/db/installed", b"", 0o644)?;
+                    let mut args = vec![
+                        "--root".into(),
+                        probe.as_os_str().to_owned(),
+                        "--initdb".into(),
+                        "--no-cache".into(),
+                        "add".into(),
+                        "--simulate".into(),
+                    ];
+                    args.extend(
+                        profile
+                            .bootstrap_packages
+                            .into_iter()
+                            .chain(profile.later_packages)
+                            .map(Into::into),
+                    );
+                    checked(
+                        runner,
+                        "apk",
+                        args,
+                        "alpine-prewipe-resolve-target-packages",
+                    )
+                })();
+                let cleanup = fs::remove_dir_all(&probe).map_err(InstallError::from);
+                result.and(cleanup)?;
+            }
+            Target::Debian => {
+                crate::shared::resources::validate_debian_probe_workspace(runner, work)?;
+                let packages = super::debian::apt_package_list_for_plan(plan.plan(), &[])?;
+                super::debian::prepare_packages(
+                    runner,
+                    work,
+                    &manifest.debian_codename,
+                    &packages,
+                )?;
+            }
+            Target::Arch => super::cachyos::prepare_assets(runner, work, plan.plan(), &[])?,
+            Target::Gentoo => {}
+            _ => return Err(InstallError::Invalid("automatic target required")),
+        }
     }
     let stage3 = match &manifest.gentoo_stage3 {
         _ if plan.plan().hold == Some(1) => None,
@@ -339,39 +409,19 @@ pub fn bootstrap<R: CommandRunner>(
             args.push("add".into());
             let profile = super::packages::package_plan(plan.plan(), layout.boot_mode(), &[])?;
             args.extend(profile.bootstrap_packages.into_iter().map(Into::into));
-            checked(runner, "apk", args, "alpine-bootstrap-rootfs")?;
+            run_checked(
+                runner,
+                &command("apk", args, "alpine-bootstrap-rootfs")
+                    .deadline(Duration::from_secs(2 * 3600)),
+            )?;
         }
-        Target::Debian => {
-            let keyring = "/usr/share/keyrings/debian-archive-keyring.gpg";
-            if !Path::new(keyring).is_file() {
-                return Err(InstallError::Invalid(
-                    "authenticated Debian archive keyring is missing",
-                ));
-            }
-            let args = vec![
-                OsString::from("--arch=amd64"),
-                "--variant=minbase".into(),
-                "--include=ca-certificates".into(),
-                "--force-check-gpg".into(),
-                format!("--keyring={keyring}").into(),
-                manifest.debian_codename.clone().into(),
-                root.as_os_str().to_owned(),
-                sources::DEBIAN_ARCHIVE.into(),
-            ];
-            // GNU wget handles HTTPS CONNECT proxies used by debootstrap. Its
-            // CA setting is independent of curl's and affects only Alpine Live.
-            let mut bootstrap = command("debootstrap", args, "debian-verified-minbase");
-            if Path::new(LIVE_TRANSPORT_CA).is_file() {
-                let wgetrc = Path::new("/run/rustaller-debootstrap-wgetrc");
-                atomic_replace(
-                    wgetrc,
-                    format!("ca_certificate = {LIVE_TRANSPORT_CA}\n").as_bytes(),
-                    0o600,
-                )?;
-                bootstrap = bootstrap.env("WGETRC", wgetrc);
-            }
-            run_checked(runner, &bootstrap)?;
-        }
+        Target::Debian => super::debian::bootstrap_checked(
+            runner,
+            root,
+            &assets.work,
+            &manifest.debian_codename,
+            None,
+        )?,
         Target::Arch => rolling::bootstrap_arch_rootfs(
             runner,
             root,
@@ -379,14 +429,14 @@ pub fn bootstrap<R: CommandRunner>(
             &[],
             &assets.work.join("pacman.conf"),
         )?,
-        Target::Gentoo => rolling::extract_gentoo(
-            runner,
-            root,
-            assets
+        Target::Gentoo => {
+            let stage3 = assets
                 .stage3
                 .as_ref()
-                .ok_or(InstallError::Invalid("verified Gentoo stage3 is missing"))?,
-        )?,
+                .ok_or(InstallError::Invalid("verified Gentoo stage3 is missing"))?;
+            rolling::extract_gentoo(runner, root, stage3)?;
+            fs::remove_file(stage3.path())?;
+        }
         _ => return Err(InstallError::Invalid("automatic target required")),
     }
     copy_live_resolver(root)?;
@@ -395,7 +445,7 @@ pub fn bootstrap<R: CommandRunner>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn configure<R: CommandRunner>(
+pub(crate) fn configure<R: CommandRunner>(
     runner: &mut R,
     root: &Path,
     plan: &ValidatedLivePlan,
@@ -404,6 +454,7 @@ pub fn configure<R: CommandRunner>(
     layout: &DiskLayout,
     root_uuid: &str,
     efi_uuid: &str,
+    devices: &crate::worker::devices::ResolvedLiveDevices,
 ) -> Result<(), InstallError> {
     validate_root(root)?;
     let mut transport = TargetTransportRunner {
@@ -431,7 +482,11 @@ pub fn configure<R: CommandRunner>(
                     args.push("--no-cache".into());
                 }
                 args.extend(packages.later_packages.into_iter().map(OsString::from));
-                chroot_checked(runner, root, args, "alpine-target-packages-and-kernel")?;
+                run_checked(
+                    runner,
+                    &chroot_command(root, args, "alpine-target-packages-and-kernel")
+                        .deadline(Duration::from_secs(2 * 3600)),
+                )?;
                 // Keep native mkinitfs features and their dependency resolution.
                 // scsi includes virtio_scsi, VMware PVSCSI and Hyper-V storvsc.
                 write_target(
@@ -454,7 +509,7 @@ pub fn configure<R: CommandRunner>(
                     chroot_checked(
                         runner,
                         root,
-                        ["mkinitfs", &version],
+                        ["mkinitfs", "-C", "gzip", &version],
                         "alpine-target-initramfs",
                     )?;
                 }
@@ -484,16 +539,13 @@ pub fn configure<R: CommandRunner>(
             _ => return Err(InstallError::Invalid("automatic target required")),
         }
         super::packages::verify_boot_driver_support(
+            runner,
             root,
+            plan.plan().target,
             layout.root_filesystem().as_str(),
-            &manifest.disk.device,
-            &manifest.network,
+            devices,
         )
-        .map_err(|_| {
-            InstallError::Invalid(
-                "selected target kernel lacks required filesystem or guest storage/network drivers",
-            )
-        })?;
+        .map_err(InstallError::Drivers)?;
         configure_accounts(runner, root, plan)?;
         let hostname = target_hostname(plan.plan());
         if plan.plan().post_install.hostname.is_none() {
@@ -1310,23 +1362,11 @@ pub(super) fn verify_efi_loader(path: &Path) -> Result<(), InstallError> {
     if !fs::symlink_metadata(path)?.is_file() {
         return Err(invalid());
     }
+    let file = File::open(path)?;
+    let size = file.metadata()?.len();
     let mut header = Vec::new();
-    File::open(path)?.take(64 * 1024).read_to_end(&mut header)?;
-    if header.len() < 64 || &header[..2] != b"MZ" {
-        return Err(invalid());
-    }
-    let offset = u32::from_le_bytes(header[60..64].try_into().unwrap()) as usize;
-    let pe = header.get(offset..).ok_or_else(invalid)?;
-    if pe.len() < 94
-        || &pe[..6] != b"PE\0\0\x64\x86"
-        || u16::from_le_bytes([pe[20], pe[21]]) < 112
-        || &pe[24..26] != b"\x0b\x02"
-        || &pe[92..94] != b"\x0a\0"
-        || pe.len() < 24 + usize::from(u16::from_le_bytes([pe[20], pe[21]]))
-    {
-        return Err(invalid());
-    }
-    Ok(())
+    file.take(64 * 1024).read_to_end(&mut header)?;
+    rustaller_boot_core::verify_efi_application(&header, size).map_err(|_| invalid())
 }
 
 fn prepare_frpc<R: CommandRunner>(runner: &mut R, work: &Path) -> Result<FrpPayload, InstallError> {
@@ -1642,44 +1682,138 @@ pub fn verify_gentoo_stage3<R: CommandRunner>(
     let signature = work.join("gentoo-stage3.asc");
     let archive = work.join(&source.filename);
     download(runner, &source.signature_url, &signature, 64 * 1024)?;
-    download(runner, &source.url, &archive, source.size)?;
-    if fs::metadata(&archive)?.len() != source.size {
-        return Err(InstallError::Invalid(
-            "Gentoo stage3 size differs from selected release",
-        ));
+    validate_stage3_workspace(runner, work, source.size)?;
+    match fs::symlink_metadata(&archive) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+        Ok(_) => {
+            return Err(InstallError::Invalid(
+                "Gentoo stage3 destination already exists",
+            ));
+        }
     }
-    verify(
-        runner,
-        &[&signature, &archive],
-        "gentoo-verify-stage3-signature",
-        "Gentoo archive signature is not bound to the pinned release primary key",
-    )?;
-    let checksum = command(
-        "sha512sum",
-        ["--check", "--status"],
-        "gentoo-check-stage3-payload",
-    )
-    .stdin(CommandInput::Bytes(
-        format!("{hash}  {}\n", archive.display()).into_bytes(),
-    ));
-    run_checked(runner, &checksum)?;
-    let members = capture(
+    let verified = (|| {
+        download(runner, &source.url, &archive, source.size)?;
+        if fs::metadata(&archive)?.len() != source.size {
+            return Err(InstallError::Invalid(
+                "Gentoo stage3 size differs from selected release",
+            ));
+        }
+        verify(
+            runner,
+            &[&signature, &archive],
+            "gentoo-verify-stage3-signature",
+            "Gentoo archive signature is not bound to the pinned release primary key",
+        )?;
+        let checksum = command(
+            "sha512sum",
+            ["--check", "--status"],
+            "gentoo-check-stage3-payload",
+        )
+        .stdin(CommandInput::Bytes(
+            format!("{hash}  {}\n", archive.display()).into_bytes(),
+        ));
+        run_checked(runner, &checksum)?;
+        measure_gentoo_archive(runner, &archive, source.size)
+    })();
+    let tar_bytes = match verified {
+        Ok(tar_bytes) => tar_bytes,
+        Err(error) => {
+            let _ = fs::remove_file(archive);
+            return Err(error);
+        }
+    };
+    Ok(VerifiedStage3 {
+        path: archive,
+        tar_bytes,
+    })
+}
+
+fn measure_gentoo_archive<R: CommandRunner>(
+    runner: &mut R,
+    archive: &Path,
+    compressed_bytes: u64,
+) -> Result<u64, InstallError> {
+    let xz_info = capture(
         runner,
         &command(
-            "tar",
-            [OsStr::new("-tJf"), archive.as_os_str()],
-            "gentoo-check-archive-paths",
+            "xz",
+            [
+                OsStr::new("--robot"),
+                "--list".as_ref(),
+                "--".as_ref(),
+                archive.as_os_str(),
+            ],
+            "gentoo-measure-signed-stage3",
         ),
     )?;
-    if members
-        .lines()
-        .any(|path| path.starts_with('/') || path.split('/').any(|part| part == ".."))
-    {
+    let tar_bytes = stage3_tar_bytes(&xz_info, compressed_bytes).ok_or(InstallError::Invalid(
+        "cannot measure the verified Gentoo stage3",
+    ))?;
+    let members = command(
+        "tar",
+        [OsStr::new("-tJf"), archive.as_os_str()],
+        "gentoo-check-archive-paths",
+    )
+    .env("XZ_DEFAULTS", "")
+    .env("XZ_OPT", STAGE3_XZ_OPTIONS)
+    .env("TAR_OPTIONS", "");
+    // Drain the member list incrementally. grep returns 1 for a complete
+    // scan without unsafe names. tar must independently succeed.
+    let filter = command(
+        "grep",
+        ["-E", r"(^/|(^|/)\.\.(/|$))"],
+        "gentoo-filter-unsafe-archive-paths",
+    )
+    .env("LC_ALL", "C")
+    .stdout_mode(OutputMode::Discard);
+    let result = runner.run_pipeline(&[members, filter])?;
+    if result.statuses.as_slice() != [Some(0), Some(1)] {
         return Err(InstallError::Invalid(
-            "Gentoo stage3 contains unsafe archive paths",
+            "Gentoo stage3 contains unsafe archive paths or failed decompression",
         ));
     }
-    Ok(VerifiedStage3 { path: archive })
+    Ok(tar_bytes)
+}
+
+fn stage3_tar_bytes(report: &str, compressed_bytes: u64) -> Option<u64> {
+    let mut entries = report
+        .lines()
+        .filter_map(|line| line.strip_prefix("file\t"));
+    let mut fields = entries.next()?.split('\t');
+    let streams = fields.next()?.parse::<u64>().ok()?;
+    let blocks = fields.next()?.parse::<u64>().ok()?;
+    let compressed = fields.next()?.parse::<u64>().ok()?;
+    let tar_bytes = fields.next()?.parse::<u64>().ok()?;
+    (entries.next().is_none()
+        && streams > 0
+        && blocks > 0
+        && compressed == compressed_bytes
+        && tar_bytes > 0
+        && tar_bytes.is_multiple_of(512))
+    .then_some(tar_bytes)
+}
+
+fn validate_stage3_workspace<R: CommandRunner>(
+    runner: &mut R,
+    work: &Path,
+    archive_bytes: u64,
+) -> Result<(), InstallError> {
+    use crate::shared::resources::{self, MemorySnapshot};
+
+    resources::validate_live_memory(
+        &crate::model::InstallPlan::new(Target::Gentoo),
+        MemorySnapshot::read()?,
+        archive_bytes,
+    )?;
+    resources::validate_live_workspace(
+        runner,
+        work,
+        "Live workspace space for the signed Gentoo stage3",
+        archive_bytes,
+        false,
+    )?;
+    Ok(())
 }
 pub fn valid_gentoo_signature(status: &str) -> bool {
     if status.lines().any(|line| {
@@ -2064,7 +2198,10 @@ fn download<R: CommandRunner>(
     ];
     run_checked(
         runner,
-        &command("curl", args, "live-verified-asset-download").stderr_mode(OutputMode::Capture),
+        &command("curl", args, "live-verified-asset-download")
+            .deadline(Duration::from_secs(3 * 3600 + 10))
+            .capture_limit(64 * 1024)
+            .stderr_mode(OutputMode::Capture),
     )?;
     let metadata = fs::symlink_metadata(path)?;
     if !metadata.is_file() || metadata.len() == 0 || metadata.len() > limit {
@@ -2077,6 +2214,18 @@ fn download<R: CommandRunner>(
 #[cfg(test)]
 mod runtime_tests {
     use super::*;
+
+    #[test]
+    fn signed_stage3_uses_xz_file_size_and_whole_tar_blocks() {
+        let report = "name\tarchive\nfile\t1\t1\t216\t10240\t0.021\tCRC64\t0\ntotals\t1\t1\t216\t10240\t0.021\tCRC64\t0\t1\n";
+        assert_eq!(stage3_tar_bytes(report, 216), Some(10240));
+        assert_eq!(stage3_tar_bytes(report, 215), None);
+        assert_eq!(
+            stage3_tar_bytes(&report.replace("10240", "10239"), 216),
+            None
+        );
+        assert_eq!(stage3_tar_bytes(&format!("{report}{report}"), 216), None);
+    }
     #[test]
     fn rescue_keeps_access_packages_without_boot_compiler_requirements() {
         let mut plan = crate::model::InstallPlan::new(Target::Alpine);
@@ -2294,13 +2443,22 @@ mod runtime_tests {
     fn efi_loader_rejects_ia32_non_efi_truncated_and_empty_payloads() {
         let scratch = Scratch::new();
         let path = scratch.0.join("BOOTX64.EFI");
-        let mut good = vec![0; 512];
+        let mut good = vec![0; 1024];
         good[..2].copy_from_slice(b"MZ");
         good[60..64].copy_from_slice(&64u32.to_le_bytes());
         good[64..70].copy_from_slice(b"PE\0\0\x64\x86");
+        good[70..72].copy_from_slice(&1u16.to_le_bytes());
         good[84..86].copy_from_slice(&240u16.to_le_bytes());
+        good[86..88].copy_from_slice(&2u16.to_le_bytes());
         good[88..90].copy_from_slice(b"\x0b\x02");
+        good[104..108].copy_from_slice(&4096u32.to_le_bytes());
+        good[144..148].copy_from_slice(&8192u32.to_le_bytes());
+        good[148..152].copy_from_slice(&512u32.to_le_bytes());
         good[156..158].copy_from_slice(&10u16.to_le_bytes());
+        good[340..344].copy_from_slice(&4096u32.to_le_bytes());
+        good[344..348].copy_from_slice(&512u32.to_le_bytes());
+        good[348..352].copy_from_slice(&512u32.to_le_bytes());
+        good[364..368].copy_from_slice(&0x2000_0000u32.to_le_bytes());
         fs::write(&path, &good).unwrap();
         verify_efi_loader(&path).unwrap();
         for (at, value) in [(0, 0), (68, 0x4c), (89, 1), (156, 3), (63, 0xff)] {
@@ -2309,7 +2467,7 @@ mod runtime_tests {
             fs::write(&path, bad).unwrap();
             assert!(verify_efi_loader(&path).is_err());
         }
-        for length in [0, 63, 90, 157, 327] {
+        for length in [0, 63, 90, 157, 327, 512, 1023] {
             fs::write(&path, &good[..length]).unwrap();
             assert!(verify_efi_loader(&path).is_err());
         }

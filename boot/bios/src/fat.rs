@@ -2,6 +2,7 @@
 use crate::Result;
 use crate::machine::read_sectors;
 use core::ptr;
+use rustaller_boot_core::boot_payload_size;
 
 pub struct Fat {
     start: u64,
@@ -20,10 +21,10 @@ pub struct File {
     pub size: u32,
     directory: bool,
 }
-pub fn u16at(b: &[u8], i: usize) -> u16 {
+fn u16at(b: &[u8], i: usize) -> u16 {
     u16::from_le_bytes(b[i..i + 2].try_into().unwrap())
 }
-pub fn u32at(b: &[u8], i: usize) -> u32 {
+fn u32at(b: &[u8], i: usize) -> u32 {
     u32::from_le_bytes(b[i..i + 4].try_into().unwrap())
 }
 
@@ -44,6 +45,9 @@ fn read(lba: u64, sectors: u32, to: &mut [u8]) -> Result<()> {
 
 impl Fat {
     pub fn open(start: u64, length: u64) -> Result<Self> {
+        if start == 0 || length == 0 || start.checked_add(length).is_none() {
+            return Err("invalid FAT32 partition bounds");
+        }
         let mut b = [0; 512];
         read(start, 1, &mut b)?;
         let fat = u16at(&b, 14) as u32;
@@ -61,17 +65,18 @@ impl Fat {
             || !matches!(b[16], 1 | 2)
             || fat == 0
             || u16at(&b, 17) != 0
+            || u16at(&b, 19) != 0
             || u16at(&b, 22) != 0
             || u16at(&b, 40) & 0x80 != 0
+            || u16at(&b, 42) != 0
             || data >= sectors
             || u64::from(sectors) > length
-            || start.checked_add(length).is_none()
         {
             return Err("unsupported FAT32 volume");
         }
         let clusters = (sectors - data) / u32::from(spc);
         let root = u32at(&b, 44);
-        if !(65525..0x0ffffff5).contains(&clusters)
+        if !(65525..=0x0fffffee).contains(&clusters)
             || u64::from(clusters + 2) > u64::from(fat_len) * 128
             || !(2..clusters + 2).contains(&root)
         {
@@ -124,9 +129,10 @@ impl Fat {
             }
             f = self.find(f.cluster, name.as_bytes())?;
         }
-        if f.directory || f.size == 0 || f.size > 512 * 1024 * 1024 {
+        if f.directory {
             return Err("invalid boot file");
         }
+        boot_payload_size(f.size.into()).map_err(|e| e.message())?;
         // A chain must end at the declared file length. This rejects loops,
         // free sectors, truncated files and unexpected trailing allocations.
         let mut c = f.cluster;
@@ -141,9 +147,10 @@ impl Fat {
     fn find(&mut self, mut cluster: u32, name: &[u8]) -> Result<File> {
         let mut buf = [0; 512];
         let mut long = [0xffff; 260];
-        let (mut pending, mut checksum) = (0xffu8, 0u8);
+        let (mut pending, mut checksum, mut slots) = (0xffu8, 0u8, 0usize);
         // Limit malformed or cyclic directories to 8192 sectors.
         let mut budget = 8192;
+        let (mut checkpoint, mut span, mut visited) = (cluster, 1, 0);
         loop {
             let sec = self.sector(cluster)?;
             for off in 0..u32::from(self.per_cluster) {
@@ -165,9 +172,11 @@ impl Fat {
                         if e[0] & 0x40 != 0 {
                             pending = order;
                             checksum = e[13];
+                            slots = usize::from(order.min(20)) * 13;
                             long.fill(0xffff);
                         }
                         if !(1..=20).contains(&order)
+                            || e[0] & 0xa0 != 0
                             || pending != order
                             || checksum != e[13]
                             || e[12] != 0
@@ -188,13 +197,15 @@ impl Fat {
                     let sum = e[..11]
                         .iter()
                         .fold(0u8, |s, b| s.rotate_right(1).wrapping_add(*b));
-                    let n = long
+                    let n = long[..slots]
                         .iter()
                         .position(|v| matches!(v, 0 | 0xffff))
-                        .unwrap_or(long.len());
+                        .unwrap_or(slots);
                     let matched = pending == 0
                         && sum == checksum
                         && name.len() == n
+                        && (n == slots
+                            || (long[n] == 0 && long[n + 1..slots].iter().all(|v| *v == 0xffff)))
                         && name
                             .iter()
                             .zip(&long)
@@ -230,6 +241,15 @@ impl Fat {
                 }
             }
             cluster = self.next(cluster)?.ok_or("file absent on boot volume")?;
+            if cluster == checkpoint {
+                return Err("cyclic FAT directory");
+            }
+            visited += 1;
+            if visited == span {
+                checkpoint = cluster;
+                span *= 2;
+                visited = 0;
+            }
         }
     }
     pub fn bytes(&mut self, f: File, offset: u32, mut out: &mut [u8]) -> Result<()> {

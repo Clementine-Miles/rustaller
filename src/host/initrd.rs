@@ -1,4 +1,6 @@
-use crate::command::{CommandInput, CommandRunner, CommandSpec, OutputMode, PipelineOutput};
+use crate::command::{
+    CommandError, CommandInput, CommandRunner, CommandSpec, OutputMode, run_pipeline_checked,
+};
 use crate::model::InstallPlan;
 use crate::plan_file::{PlanFileError, PrivatePlanFile};
 use std::fmt;
@@ -27,6 +29,7 @@ pub(super) const ARCH_LIVE_BASE_PACKAGES: &[&str] = &[
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum InitrdError {
     ConfigureIpAnchorNotUnique,
+    DhcpHandoffAnchorNotUnique,
     BasePackageAnchorNotUnique,
     AlreadyPatched,
     WorkerVersionMismatch,
@@ -36,6 +39,7 @@ pub enum InitrdError {
     ArchiveNotRegular,
     EmptyArchive,
     CommandStart(String),
+    CommandExecution(String),
     CommandFailed {
         program: String,
         status: Option<i32>,
@@ -56,6 +60,9 @@ impl fmt::Display for InitrdError {
             Self::ConfigureIpAnchorNotUnique => {
                 f.write_str("Alpine initrd configure_ip() anchor is missing or ambiguous")
             }
+            Self::DhcpHandoffAnchorNotUnique => f.write_str(
+                "Alpine initrd switch_root lease handoff anchor is missing or ambiguous",
+            ),
             Self::BasePackageAnchorNotUnique => {
                 f.write_str("Alpine initrd base package anchor is missing or ambiguous")
             }
@@ -73,6 +80,7 @@ impl fmt::Display for InitrdError {
             Self::ArchiveNotRegular => f.write_str("Alpine initrd archive must be a regular file"),
             Self::EmptyArchive => f.write_str("Alpine initrd archive output is empty"),
             Self::CommandStart(error) => write!(f, "Cannot start initrd archive command: {error}"),
+            Self::CommandExecution(error) => write!(f, "Initrd archive execution stopped: {error}"),
             Self::CommandFailed { program, status } => {
                 write!(
                     f,
@@ -96,6 +104,19 @@ impl From<PlanFileError> for InitrdError {
 impl From<io::Error> for InitrdError {
     fn from(error: io::Error) -> Self {
         Self::Filesystem(error.to_string())
+    }
+}
+
+impl From<CommandError> for InitrdError {
+    fn from(error: CommandError) -> Self {
+        match error {
+            CommandError::Start { .. } => Self::CommandStart(error.to_string()),
+            CommandError::Execution { .. } => Self::CommandExecution(error.to_string()),
+            CommandError::Failed { program, status } => Self::CommandFailed {
+                program: program.to_string_lossy().into_owned(),
+                status,
+            },
+        }
     }
 }
 
@@ -130,16 +151,9 @@ pub fn unpack_initrd<R: CommandRunner>(
             .stdout_mode(OutputMode::Stream)
             .stderr_mode(OutputMode::Stream),
     ];
-    let output = match runner.run_pipeline(&commands) {
-        Ok(output) => output,
-        Err(error) => {
-            let _ = fs::remove_dir_all(staging);
-            return Err(InitrdError::CommandStart(error.to_string()));
-        }
-    };
-    if let Err(error) = check_pipeline(&output, &["zcat", "cpio"]) {
+    if let Err(error) = run_pipeline_checked(runner, &commands) {
         let _ = fs::remove_dir_all(staging);
-        return Err(error);
+        return Err(error.into());
     }
     Ok(())
 }
@@ -150,51 +164,29 @@ pub fn repack_initrd<R: CommandRunner>(
     archive: &Path,
 ) -> Result<(), InitrdError> {
     ensure_real_directory(staging, false)?;
-    let commands = [
-        CommandSpec::new("find", ["."])
-            .phase("alpine-initrd-repack")
-            .cwd(staging)
-            .stdin(CommandInput::Null)
-            .stdout_mode(OutputMode::Stream)
-            .stderr_mode(OutputMode::Stream),
-        CommandSpec::new("cpio", ["--quiet", "-o", "-H", "newc", "-R", "0:0"])
-            .phase("alpine-initrd-repack")
-            .cwd(staging)
-            .stdin(CommandInput::Null)
-            .stdout_mode(OutputMode::Stream)
-            .stderr_mode(OutputMode::Stream),
-        CommandSpec::new("gzip", ["-1"])
-            .phase("alpine-initrd-repack")
-            .cwd(staging)
-            .stdin(CommandInput::Null)
-            .stdout_mode(OutputMode::Capture)
-            .stderr_mode(OutputMode::Stream),
-    ];
-    let output = runner
-        .run_pipeline(&commands)
-        .map_err(|error| InitrdError::CommandStart(error.to_string()))?;
-    check_pipeline(&output, &["find", "cpio", "gzip"])?;
-    if output.stdout.is_empty() {
-        return Err(InitrdError::EmptyArchive);
-    }
     if fs::symlink_metadata(archive).is_ok_and(|metadata| !metadata.file_type().is_file()) {
         return Err(InitrdError::ArchiveNotRegular);
     }
-    atomic_replace(archive, &output.stdout, 0o644)
-}
-
-fn check_pipeline(output: &PipelineOutput, programs: &[&str]) -> Result<(), InitrdError> {
-    let Some(program) = programs.last() else {
-        return Err(InitrdError::CommandStart("empty pipeline".to_owned()));
-    };
-    let status = output.statuses.last().copied().flatten();
-    if status != Some(0) {
-        return Err(InitrdError::CommandFailed {
-            program: (*program).to_owned(),
-            status,
-        });
-    }
-    Ok(())
+    // The repacked archive contains the private deployment plan. Keep the
+    // temporary file private and publish only a nonempty, complete pipeline.
+    crate::fsutil::atomic_write(archive, 0o600, |file| {
+        let spec = |program: &str, args: &[&str]| {
+            CommandSpec::new(program, args)
+                .phase("alpine-initrd-repack")
+                .cwd(staging)
+                .stdin(CommandInput::Null)
+        };
+        let commands = [
+            spec("find", &["."]),
+            spec("cpio", &["--quiet", "-o", "-H", "newc", "-R", "0:0"]),
+            spec("gzip", &["-1"]).stdout_file(file)?,
+        ];
+        run_pipeline_checked(runner, &commands)?;
+        if file.metadata()?.len() == 0 {
+            return Err(InitrdError::EmptyArchive);
+        }
+        Ok(())
+    })
 }
 
 pub fn stage_alpine_initrd(
@@ -330,6 +322,34 @@ pub fn inject_network_bootstrap(init_script: &str) -> Result<String, InitrdError
         return Err(InitrdError::ConfigureIpAnchorNotUnique);
     }
     Ok(output)
+}
+
+pub fn stage_dhcp_handoff(initrd_root: &Path) -> Result<(), InitrdError> {
+    // Alpine's diskless path has unpacked the private apkovl here. Transfer
+    // only Rustaller's lease state, before switch_root removes the old root.
+    const ANCHOR: &str = "# setup bootchart for switch_root\n";
+    const MARKER: &str = "# Rustaller Live DHCP bootstrap lease handoff";
+    let init = initrd_root.join("init");
+    let source = fs::read_to_string(&init)?;
+    if source.contains(MARKER) {
+        return Err(InitrdError::AlreadyPatched);
+    }
+    if source.matches(ANCHOR).count() != 1 {
+        return Err(InitrdError::DhcpHandoffAnchorNotUnique);
+    }
+    let patched = source.replace(ANCHOR, concat!(
+        "# Rustaller Live DHCP bootstrap lease handoff\n",
+        "for lease in /configs/live-leases/[0-9a-f]*; do\n",
+        "    [ -f \"$lease\" ] || continue\n",
+        "    cp -p \"$lease\" \"$sysroot/configs/live-leases/${lease##*/}.bootstrap\" || echo 'Rustaller: unable to copy bootstrap lease state' >&2\n",
+        "done\n\n",
+        "# setup bootchart for switch_root\n",
+    ));
+    atomic_replace(
+        &init,
+        patched.as_bytes(),
+        fs::metadata(&init)?.permissions().mode() & 0o777,
+    )
 }
 
 fn inject_arch_live_base(source: &str) -> Result<String, InitrdError> {

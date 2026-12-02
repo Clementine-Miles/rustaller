@@ -1,6 +1,6 @@
 //! Rustaller's lock and state record live outside the source's configuration.
 //! No reset path invokes kexec, changes boot files or requests a reboot.
-use crate::command::{CommandOutput, CommandRunner, CommandSpec, PipelineOutput, SystemRunner};
+use crate::command::{CancellableRunner, Cancellation, SystemRunner};
 use crate::fsutil::{atomic_replace, effective_uid};
 use std::fmt;
 use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
@@ -284,6 +284,24 @@ impl State {
         Ok(())
     }
 
+    fn cancellation(&self, phase: Phase, operation: Option<String>) -> Cancellation {
+        let state = Self {
+            path: self.path.clone(),
+            live: self.live,
+        };
+        Cancellation::new(move || {
+            // Records are atomically replaced. Never wait on a lifecycle lock
+            // while a running command is checking whether it should stop.
+            let current = state.read_record().map_err(io::Error::other)?;
+            Ok(!current.is_some_and(|record| {
+                record.phase == phase
+                    && operation
+                        .as_ref()
+                        .is_none_or(|expected| &record.operation == expected)
+            }))
+        })
+    }
+
     fn discard(&self, record: &Record) -> Result<(), LifecycleError> {
         let workspace = record.workspace(self);
         match fs::symlink_metadata(&workspace) {
@@ -420,30 +438,13 @@ impl Preparation {
             .filter(|record| record.operation == self.record.operation)
             .ok_or(LifecycleError::Unsafe("Rustaller operation state changed"))
     }
-}
 
-pub(crate) struct CancelAware<'a, R>(pub(crate) &'a Preparation, pub(crate) &'a mut R);
-impl<R: CommandRunner> CommandRunner for CancelAware<'_, R> {
-    fn run(&mut self, command: &CommandSpec) -> io::Result<CommandOutput> {
-        self.check()?;
-        self.1.run(command)
-    }
-    fn run_pipeline(&mut self, commands: &[CommandSpec]) -> io::Result<PipelineOutput> {
-        self.check()?;
-        self.1.run_pipeline(commands)
-    }
-}
-impl<R> CancelAware<'_, R> {
-    fn check(&self) -> io::Result<()> {
-        let _guard = self
-            .0
-            .state
-            .lock("state.lock", true)
-            .map_err(io::Error::other)?;
-        if self.0.current().map_err(io::Error::other)?.phase != Phase::Preparing {
-            return Err(io::Error::other("Rustaller preparation was cancelled"));
-        }
-        Ok(())
+    pub(crate) fn runner<'a, R>(&self, runner: &'a mut R) -> CancellableRunner<'a, R> {
+        CancellableRunner::new(
+            runner,
+            self.state
+                .cancellation(Phase::Preparing, Some(self.record.operation.clone())),
+        )
     }
 }
 
@@ -550,7 +551,7 @@ fn reset_original(state: &State, boot: &str) -> Result<&'static str, LifecycleEr
         record.phase = Phase::Cancelled;
         state.write_record(&record)?;
         return Ok(
-            "Preparation cancellation requested. Staging is cleaned once the current preparation command exits.",
+            "Preparation cancellation requested. Rustaller will stop the preparation and clean its staging files.",
         );
     }
     state.discard(&record)?;
@@ -600,6 +601,15 @@ impl LiveBoundary {
         self.0.write_record(&record)?;
         Ok(true)
     }
+    pub(crate) fn preparation_runner<'a, R>(&self, runner: &'a mut R) -> CancellableRunner<'a, R> {
+        CancellableRunner::new(runner, self.0.cancellation(Phase::LiveReady, None))
+    }
+    pub(crate) fn is_cancelled(&self) -> Result<bool, LifecycleError> {
+        Ok(self
+            .0
+            .read_record()?
+            .is_some_and(|record| record.phase == Phase::Cancelled))
+    }
     pub(crate) fn installed(&self) -> Result<(), LifecycleError> {
         let _guard = self.0.lock("state.lock", true)?;
         let mut record = self
@@ -634,6 +644,7 @@ impl LiveBoundary {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::command::{CommandRunner, CommandSpec};
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     struct Fixture(PathBuf, State);
@@ -691,7 +702,7 @@ mod tests {
         assert!(fixture.reset().unwrap().contains("requested"));
         assert!(preparation.workspace().exists());
         let mut runner = crate::command::MockRunner::empty();
-        let mut runner = CancelAware(&preparation, &mut runner);
+        let mut runner = preparation.runner(&mut runner);
         assert!(runner.run(&CommandSpec::new("test", ["unused"])).is_err());
         assert!(preparation.finish().is_err());
         preparation.discard().unwrap();

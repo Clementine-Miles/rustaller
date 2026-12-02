@@ -21,6 +21,14 @@ pub(crate) fn replace_config(path: &Path, contents: &[u8]) -> io::Result<()> {
 }
 
 pub(crate) fn atomic_replace(path: &Path, contents: &[u8], mode: u32) -> io::Result<()> {
+    atomic_write(path, mode, |file| file.write_all(contents))
+}
+
+pub(crate) fn atomic_write<E: From<io::Error>>(
+    path: &Path,
+    mode: u32,
+    write: impl FnOnce(&mut fs::File) -> Result<(), E>,
+) -> Result<(), E> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("file has no parent directory"))?;
@@ -34,21 +42,26 @@ pub(crate) fn atomic_replace(path: &Path, contents: &[u8], mode: u32) -> io::Res
         {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.into()),
         };
-        let result = (|| {
-            file.write_all(contents)?;
+        let result = (|| -> Result<(), E> {
+            write(&mut file)?;
             file.set_permissions(Permissions::from_mode(mode))?;
             file.sync_all()?;
             drop(file);
             Ok(())
         })();
-        return finish_publication(&temporary, path, result);
+        if let Err(error) = result {
+            let _ = fs::remove_file(&temporary);
+            return Err(error);
+        }
+        return finish_publication(&temporary, path, Ok(())).map_err(Into::into);
     }
     Err(io::Error::new(
         io::ErrorKind::AlreadyExists,
         "cannot allocate a unique temporary file",
-    ))
+    )
+    .into())
 }
 
 /// Replace the link itself, never its target; the caller validates ownership

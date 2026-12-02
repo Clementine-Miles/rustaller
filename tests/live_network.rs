@@ -121,8 +121,8 @@ impl NetworkRunner {
     fn dhcp(&self) -> Vec<String> {
         self.calls
             .iter()
-            .filter(|call| call.program == "timeout")
-            .map(|call| call.args[1].to_string_lossy().into_owned())
+            .filter(|call| matches!(call.program.to_str(), Some("udhcpc" | "udhcpc6")))
+            .map(|call| call.program.to_string_lossy().into_owned())
             .collect()
     }
 }
@@ -153,7 +153,7 @@ impl CommandRunner for NetworkRunner {
         } else {
             String::new()
         };
-        let status = if command.program == "timeout" {
+        let status = if matches!(command.program.to_str(), Some("udhcpc" | "udhcpc6")) {
             self.timeout_status
         } else {
             0
@@ -201,7 +201,7 @@ fn manifest() -> DeploymentManifest {
 
 fn scratch() -> Scratch {
     let scratch = Scratch::with_etc("live-network");
-    for sysctl in ["accept_ra", "autoconf", "disable_ipv6"] {
+    for sysctl in ["accept_ra", "autoconf", "disable_ipv6", "accept_ra_defrtr"] {
         scratch.write(&format!("proc/sys/net/ipv6/conf/eth0/{sysctl}"), "1\n");
     }
     scratch

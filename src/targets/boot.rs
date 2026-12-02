@@ -1,5 +1,6 @@
 //! Installation and maintenance of native Linux boot generations on UUID-bound FAT32.
 //! Both firmware paths consume the same versioned TOML and verified artifacts.
+use super::packages::BootDriverPolicy;
 use crate::command::{CommandInput, CommandRunner, CommandSpec, capture_checked};
 use crate::model::{BootMode, Target};
 use crate::shared::configure::{validate_planned_file, validate_root, write_config};
@@ -147,7 +148,12 @@ pub fn install_hooks(root: &Path, target: Target, worker: &[u8]) -> Result<()> {
 fn install_generator_guards(root: &Path, target: Target) -> Result<()> {
     const CHECK: &str = "/usr/local/libexec/rustaller-boot-update check || exit 1\n";
     let (relative, mut guard) = match target {
-        Target::Arch => ("etc/mkinitcpio.conf", CHECK.to_owned()),
+        Target::Arch => (
+            "etc/mkinitcpio.conf",
+            format!(
+                "{CHECK}rustaller_hooks=()\nfor rustaller_hook in \"${{HOOKS[@]}}\"; do\n  if [[ \"$rustaller_hook\" != autodetect ]]; then\n    rustaller_hooks+=(\"$rustaller_hook\")\n  fi\ndone\nHOOKS=(\"${{rustaller_hooks[@]}}\")\nunset rustaller_hooks rustaller_hook\n"
+            ),
+        ),
         // Build-only package configuration is sourced before output is touched.
         // Do not use initramfs.conf/conf.d: mkinitramfs copies those into the
         // image and /init sources them without the installed Rust worker.
@@ -482,49 +488,37 @@ fn refresh_inner(runner: &mut impl CommandRunner, root: &Path, installing: bool)
     verify_loaders(root, state.firmware)?;
     let _lock = refresh_lock(root)?;
     let boot = root.join("boot");
-    let active_toml = native_active(&boot, installing, state.firmware)?;
-    let mut family = selected_family(root, active_toml.as_deref())?;
+    let primary = validated_config(&boot, NATIVE_CONFIG, state.firmware)?;
+    let recovery = validated_config(&boot, BACKUP_CONFIG, state.firmware)?;
+    let active_toml = primary.as_ref().or(recovery.as_ref()).map(|(text, _)| text);
+    if active_toml.is_none() && !installing {
+        return Err("boot.toml and its recovery copy are missing".into());
+    }
+    let mut family = selected_family(root, active_toml.map(String::as_str))?;
     cleanup_temporaries(&boot)?;
     if boot.join("rustaller").is_dir() {
         cleanup_temporaries(&boot.join("rustaller"))?;
     }
-    let mut kernels: Vec<_> = fs::read_dir(&boot)
-        .map_err(|e| e.to_string())?
-        .collect::<std::io::Result<Vec<_>>>()
-        .map_err(|e| e.to_string())?;
-    kernels.sort_by(|a, b| {
-        kernel_order(
-            &b.file_name().to_string_lossy(),
-            &a.file_name().to_string_lossy(),
-        )
-    });
     let mut pairs = Vec::new();
-    for entry in kernels {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        let Some(version) = name.strip_prefix("vmlinuz-") else {
-            continue;
-        };
-        if version.ends_with(".old") {
-            continue;
+    let mut unavailable = Vec::new();
+    let driver_policy = if installing {
+        // Target installation verified the same native files before setup.
+        None
+    } else {
+        BootDriverPolicy::read(root)?
+    };
+    for pair in discover_native_pairs(root)? {
+        let release = kernel_release(&pair.1.0)?;
+        if module_tree(root, &release)?.is_some() {
+            pairs.push(pair);
+        } else {
+            unavailable.push(release);
         }
-        let initrd = [
-            format!("initrd.img-{version}"),
-            format!("initramfs-{version}.img"),
-            format!("initramfs-{version}"),
-        ]
-        .into_iter()
-        .map(|p| boot.join(p))
-        .find(|p| p.is_file());
-        let Some(initrd) = initrd else {
-            return Err(format!(
-                "kernel {name} has no matching initramfs; previous configuration retained"
-            ));
-        };
-        pairs.push((
-            version.to_owned(),
-            checked_source(root, &entry.path())?,
-            checked_source(root, &initrd)?,
+    }
+    if pairs.is_empty() {
+        return Err(format!(
+            "native kernels have no matching installed module tree and depmod metadata: {}",
+            unavailable.join(", ")
         ));
     }
     if let Some(selected) = &family {
@@ -545,39 +539,51 @@ fn refresh_inner(runner: &mut impl CommandRunner, root: &Path, installing: bool)
             family = None;
         }
     }
-    if pairs.is_empty() || pairs.len() > 8 {
-        return Err("require 1-8 complete kernel/initramfs pairs".into());
-    }
-    for (name, kernel, _) in &pairs {
-        if !safe_boot_path(name) || name.contains('/') {
-            return Err("unsafe kernel release name".into());
-        }
-        verify_kernel(&kernel.0, state.firmware)?;
-    }
     let mut microcode = Vec::new();
     for name in ["intel-ucode.img", "amd-ucode.img"] {
         let path = boot.join(name);
         match fs::symlink_metadata(&path) {
-            Ok(_) => microcode.push(checked_source(root, &path)?),
+            Ok(_) => microcode.push(checked_source(&boot, &path)?),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.to_string()),
         }
     }
+    for (_, kernel, initrd) in &pairs {
+        verify_payloads(
+            &kernel.0,
+            state.firmware,
+            0, // The final configuration is checked with the actual command line.
+            microcode
+                .iter()
+                .map(|v| v.1)
+                .chain(std::iter::once(initrd.1)),
+        )?;
+    }
     // Flat native files are the only sources: never traverse our generation
     // directories, even though both sources and destinations now live on FAT.
-    let reuse = reusable_sources(&boot, active_toml.as_deref(), &pairs, &microcode)?;
+    let reuse = reusable_sources(&boot, active_toml.map(String::as_str), &pairs, &microcode)?;
     let needed = pairs
         .iter()
         .flat_map(|(_, k, i)| [k, i])
         .chain(&microcode)
         .filter(|source| !reuse.contains_key(&source.0))
-        .map(|source| source.1)
-        .sum::<u64>();
+        .try_fold(0u64, |total, source| total.checked_add(source.1))
+        .ok_or("incoming boot generation size overflow")?;
     prune_old_generations(root, state.firmware)?;
-    if boot.join(NATIVE_CONFIG).is_file()
-        && let Some(active) = &active_toml
+    if let Some((active, cfg)) = &primary
+        && active.lines().any(is_integrity_record)
         && unchanged(&boot, active, &pairs, &microcode)?
         && root_identity(active, &state)?
+        && cfg
+            .entries
+            .iter()
+            .filter(|entry| managed_current(&entry.name) || managed_previous(&entry.name))
+            .try_fold(true, |supported, entry| {
+                recovery_modules(root, &boot, entry, driver_policy.as_ref())
+                    .map(|available| supported && available)
+            })?
+        && let Some((_, backup)) = &recovery
+        && recovery_modules(root, &boot, backup.default_entry(), driver_policy.as_ref())?
     {
         return Ok(());
     }
@@ -592,8 +598,13 @@ fn refresh_inner(runner: &mut impl CommandRunner, root: &Path, installing: bool)
         .ok_or("cannot establish FAT free space")?;
     // Existing native files and BOTH referenced generations remain allocated.
     // Require the complete new generation plus metadata/recovery reserve.
-    if available < needed.saturating_add(1024 * 1024) {
-        return Err("FAT32 /boot lacks space for a complete new generation and recovery reserve; previous boot remains intact; free space or enlarge /boot".into());
+    let required = needed
+        .checked_add(1024 * 1024)
+        .ok_or("FAT32 capacity calculation overflow")?;
+    if available < required {
+        return Err(format!(
+            "FAT32 /boot needs {required} bytes for the incoming generation and recovery reserve, with {available} bytes available. Free space or enlarge /boot."
+        ));
     }
     let generation = format!(
         "rustaller-{}-{}",
@@ -631,27 +642,50 @@ fn refresh_inner(runner: &mut impl CommandRunner, root: &Path, installing: bool)
                 path
             }
         };
+        // Check the exact images being published, including an old immutable
+        // image reused by byte comparison.
+        if let Some(policy) = &driver_policy {
+            let release = kernel_release(&boot.join(&k))?;
+            policy.verify(runner, root, &boot.join(&init), &release)?;
+        }
         entries.push((version, k, init));
     }
     publish_toml(
-        &boot,
+        root,
         &state,
-        active_toml.as_deref(),
+        primary.as_ref().or(recovery.as_ref()),
+        recovery.as_ref(),
         &entries,
         &modules,
         family.as_ref().map(|f| f.package.as_str()),
     )?;
-    verify(root)?;
     prune_old_generations(root, state.firmware)
 }
 
 pub fn verify(root: &Path) -> Result<()> {
     let state = read_state(root)?;
+    let policy = BootDriverPolicy::read(root)?;
     let boot = root.join("boot");
-    let text = config_text(&boot, NATIVE_CONFIG)?.ok_or("active boot.toml missing")?;
-    validate_toml(&boot, &text, state.firmware)?;
+    let (text, cfg) = validated_config(&boot, NATIVE_CONFIG, state.firmware)?
+        .ok_or("active boot.toml missing")?;
     if !root_identity(&text, &state)? {
         return Err("boot.toml root identity differs from recorded install state".into());
+    }
+    for entry in &cfg.entries {
+        if (managed_current(&entry.name) || managed_previous(&entry.name))
+            && !recovery_modules(root, &boot, entry, policy.as_ref())?
+        {
+            return Err(format!(
+                "entry {} has no matching installed module tree",
+                entry.name
+            ));
+        }
+    }
+    if let Some((text, recovery)) = validated_config(&boot, BACKUP_CONFIG, state.firmware)?
+        && (!root_identity(&text, &state)?
+            || !recovery_modules(root, &boot, recovery.default_entry(), policy.as_ref())?)
+    {
+        return Err("recovery configuration has no matching root or module tree".into());
     }
     verify_loaders(root, state.firmware)
 }
@@ -672,32 +706,263 @@ fn config_text(boot: &Path, name: &str) -> Result<Option<String>> {
 
 fn validate_toml(boot: &Path, text: &str, mode: BootMode) -> Result<rustaller_boot_core::Config> {
     let cfg = rustaller_boot_core::Config::parse(text).map_err(|e| e.to_string())?;
+    let cmdline_len = cfg.cmdline().map_err(|e| e.to_string())?.len();
     for entry in &cfg.entries {
-        for path in std::iter::once(&entry.kernel).chain(&entry.initrds) {
-            checked_source(boot, &boot.join(&path[1..]))?;
-        }
-        verify_kernel(&boot.join(&entry.kernel[1..]), mode)?;
+        let check = || {
+            let kernel = checked_source(boot, &boot.join(&entry.kernel[1..]))?;
+            let sizes = entry
+                .initrds
+                .iter()
+                .map(|path| checked_source(boot, &boot.join(&path[1..])).map(|v| v.1))
+                .collect::<Result<Vec<_>>>()?;
+            verify_payloads(&kernel.0, mode, cmdline_len, sizes)
+        };
+        check().map_err(|e| format!("boot entry {}: {e}", entry.name))?;
     }
     Ok(cfg)
 }
 
-fn native_active(boot: &Path, installing: bool, mode: BootMode) -> Result<Option<String>> {
-    if let Some(active) = config_text(boot, NATIVE_CONFIG)? {
-        validate_toml(boot, &active, mode)?;
-        return Ok(Some(active));
-    }
-    if let Some(previous) = config_text(boot, BACKUP_CONFIG)? {
-        validate_toml(boot, &previous, mode)?;
-        return Ok(Some(previous));
-    }
-    if installing {
+fn validated_config(boot: &Path, path: &str, mode: BootMode) -> Result<Option<BootDocument>> {
+    let Some(text) = config_text(boot, path)? else {
         return Ok(None);
-    }
-    Err("boot.toml and its recovery copy are missing".into())
+    };
+    let cfg = validate_toml(boot, &text, mode)?;
+    verify_integrity(boot, &text, &cfg)?;
+    Ok(Some((text, cfg)))
 }
 
 type Source = (PathBuf, u64);
 type KernelPair = (String, Source, Source);
+
+/// Return the native initramfs paths together with the release embedded in
+/// each matching kernel. Native file names can identify a package family only.
+pub fn native_pairs(root: &Path) -> Result<Vec<(PathBuf, String)>> {
+    discover_native_pairs(root)?
+        .into_iter()
+        .map(|(_, (kernel, _), (initrd, _))| Ok((initrd, kernel_release(&kernel)?)))
+        .collect()
+}
+
+fn discover_native_pairs(root: &Path) -> Result<Vec<KernelPair>> {
+    let boot = root.join("boot");
+    let mut pairs = Vec::new();
+    for entry in fs::read_dir(&boot).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name();
+        let Some(version) = name.to_str().and_then(|name| name.strip_prefix("vmlinuz-")) else {
+            continue;
+        };
+        if version.ends_with(".old") {
+            continue;
+        }
+        if !safe_boot_path(version) || version.contains('/') {
+            return Err("unsafe kernel release name".into());
+        }
+        let initrd = [
+            format!("initrd.img-{version}"),
+            format!("initramfs-{version}.img"),
+            format!("initramfs-{version}"),
+        ]
+        .into_iter()
+        .map(|p| boot.join(p))
+        .find(|p| p.is_file())
+        .ok_or_else(|| format!("kernel vmlinuz-{version} has no matching initramfs"))?;
+        pairs.push((
+            version.to_owned(),
+            checked_source(&boot, &entry.path())?,
+            checked_source(&boot, &initrd)?,
+        ));
+    }
+    if pairs.is_empty() || pairs.len() > 8 {
+        return Err("require 1-8 complete native kernel/initramfs pairs".into());
+    }
+    pairs.sort_by(|a, b| kernel_order(&b.0, &a.0));
+    Ok(pairs)
+}
+
+fn kernel_release(kernel: &Path) -> Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = fs::File::open(kernel).map_err(|e| e.to_string())?;
+    let mut header = [0u8; 0x210];
+    file.read_exact(&mut header).map_err(|e| e.to_string())?;
+    let setup_sects = match header[0x1f1] {
+        0 => 4,
+        count => u64::from(count),
+    };
+    // Linux's `kernel_version` points into real-mode setup, relative to 0x200.
+    let offset = u64::from(u16::from_le_bytes([header[0x20e], header[0x20f]]));
+    let offset = 0x200 + offset;
+    let available = ((setup_sects + 1) * 512)
+        .checked_sub(offset)
+        .filter(|len| offset >= header.len() as u64 && *len != 0)
+        .ok_or("invalid Linux kernel release offset")?;
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|e| e.to_string())?;
+    let mut version = [0u8; 256];
+    let len = available.min(version.len() as u64) as usize;
+    file.read_exact(&mut version[..len])
+        .map_err(|e| e.to_string())?;
+    let end = version[..len]
+        .iter()
+        .position(|&byte| byte == 0)
+        .ok_or("unterminated Linux kernel version")?;
+    let release = version[..end]
+        .split(|byte| byte.is_ascii_whitespace())
+        .next()
+        .filter(|release| !release.is_empty() && release.len() <= 128)
+        .and_then(|release| std::str::from_utf8(release).ok())
+        .filter(|release| {
+            release.as_bytes()[0].is_ascii_digit()
+                && safe_boot_path(release)
+                && !release.contains('/')
+        })
+        .ok_or("invalid Linux kernel release")?;
+    Ok(release.to_owned())
+}
+
+pub(super) fn module_tree(root: &Path, release: &str) -> Result<Option<PathBuf>> {
+    if !safe_boot_path(release) || release.contains('/') {
+        return Err("unsafe kernel module release".into());
+    }
+    for base in ["usr/lib/modules", "lib/modules"] {
+        let path = root.join(base).join(release);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => return Err(format!("invalid module directory for kernel {release}")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+        let tree = match fs::canonicalize(path) {
+            Ok(tree) if tree.starts_with(root) => tree,
+            Ok(_) => return Err("kernel module tree escapes the target root".into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.to_string()),
+        };
+        let metadata_present = |name| match fs::symlink_metadata(tree.join(name)) {
+            Ok(metadata) => Ok(metadata.is_file() && metadata.len() <= 8 * 1024 * 1024),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.to_string()),
+        };
+        if metadata_present("modules.dep")? && metadata_present("modules.builtin")? {
+            return Ok(Some(tree));
+        }
+    }
+    Ok(None)
+}
+
+fn recovery_modules(
+    root: &Path,
+    boot: &Path,
+    entry: &rustaller_boot_core::Entry,
+    policy: Option<&BootDriverPolicy>,
+) -> Result<bool> {
+    // Legacy and custom images can be loader-compatible without exposing a
+    // verifiable release. They remain explicit custom entries when applicable.
+    let Ok(release) = kernel_release(&boot.join(&entry.kernel[1..])) else {
+        return Ok(false);
+    };
+    Ok(module_tree(root, &release)?.is_some()
+        && policy.is_none_or(|policy| policy.verify_modules(root, &release).is_ok()))
+}
+
+const INTEGRITY_PREFIX: &str = "# rustaller-sha256 ";
+
+fn is_integrity_record(line: &str) -> bool {
+    line.starts_with(INTEGRITY_PREFIX)
+}
+
+fn managed_artifact(path: &str) -> bool {
+    path.strip_prefix('/')
+        .and_then(|path| path.split_once('/'))
+        .is_some_and(|(directory, _)| managed_generation(directory))
+}
+
+fn managed_artifacts(cfg: &rustaller_boot_core::Config) -> std::collections::BTreeSet<&str> {
+    cfg.entries
+        .iter()
+        .flat_map(|entry| {
+            std::iter::once(entry.kernel.as_str()).chain(entry.initrds.iter().map(String::as_str))
+        })
+        .filter(|path| managed_artifact(path))
+        .collect()
+}
+
+fn artifact_digest(boot: &Path, path: &str) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let (source, size) = checked_source(boot, &boot.join(&path[1..]))?;
+    let mut file = fs::File::open(source)
+        .map_err(|e| e.to_string())?
+        .take(size + 1);
+    let mut hash = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut bytes = 0;
+    loop {
+        let count = file.read(&mut buffer).map_err(|e| e.to_string())?;
+        if count == 0 {
+            break;
+        }
+        bytes += count as u64;
+        hash.update(&buffer[..count]);
+    }
+    if bytes != size {
+        return Err(format!("boot artifact changed while hashing {path}"));
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+fn verify_integrity(boot: &Path, text: &str, cfg: &rustaller_boot_core::Config) -> Result<()> {
+    let mut records = std::collections::BTreeMap::new();
+    for record in text
+        .lines()
+        .filter_map(|line| line.strip_prefix(INTEGRITY_PREFIX))
+    {
+        let (hash, path) = record
+            .split_once(' ')
+            .ok_or("invalid boot artifact integrity record")?;
+        if hash.len() != 64
+            || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+            || !rustaller_boot_core::valid_boot_path(path)
+            || !managed_artifact(path)
+            || records.insert(path, hash).is_some()
+        {
+            return Err("invalid or duplicate boot artifact integrity record".into());
+        }
+    }
+    // Schema-1 configurations from older release helpers have no records.
+    if records.is_empty() {
+        return Ok(());
+    }
+    for path in managed_artifacts(cfg) {
+        let expected = records
+            .get(path)
+            .ok_or("missing managed boot artifact integrity record")?;
+        if !artifact_digest(boot, path)?.eq_ignore_ascii_case(expected) {
+            return Err(format!("boot artifact checksum changed: {path}"));
+        }
+    }
+    Ok(())
+}
+
+fn record_integrity(
+    boot: &Path,
+    text: &str,
+    cfg: &rustaller_boot_core::Config,
+    digests: &mut std::collections::BTreeMap<String, String>,
+) -> Result<String> {
+    use std::fmt::Write;
+    let mut result = String::new();
+    for line in text.lines().filter(|line| !is_integrity_record(line)) {
+        writeln!(result, "{line}").expect("write to string");
+    }
+    for path in managed_artifacts(cfg) {
+        if !digests.contains_key(path) {
+            digests.insert(path.into(), artifact_digest(boot, path)?);
+        }
+        writeln!(result, "{INTEGRITY_PREFIX}{} {path}", digests[path]).expect("write to string");
+    }
+    Ok(result)
+}
 
 fn root_identity(text: &str, state: &BootState) -> Result<bool> {
     let cfg = rustaller_boot_core::Config::parse(text).map_err(|e| e.to_string())?;
@@ -801,25 +1066,28 @@ fn unchanged(boot: &Path, text: &str, pairs: &[KernelPair], microcode: &[Source]
     Ok(true)
 }
 
+type BootDocument = (String, rustaller_boot_core::Config);
+
 fn publish_toml(
-    boot: &Path,
+    root: &Path,
     state: &BootState,
-    active: Option<&str>,
+    active: Option<&BootDocument>,
+    recovery: Option<&BootDocument>,
     pairs: &[(String, String, String)],
     modules: &[String],
     family: Option<&str>,
 ) -> Result<()> {
-    use rustaller_boot_core::{Entry, create, replace_entries_for_root};
-    let old = active
-        .map(|text| validate_toml(boot, text, state.firmware))
-        .transpose()?;
+    use rustaller_boot_core::{Entry, create, replace_entries_for_root_and_default};
+    let boot = root.join("boot");
+    let policy = BootDriverPolicy::read(root)?;
+    let old = active.map(|(_, cfg)| cfg);
     let mut names = std::collections::BTreeSet::from(["current".to_owned(), "previous".to_owned()]);
     let mut entries = Vec::new();
     for (i, (version, k, rd)) in pairs.iter().enumerate() {
         let name = if i == 0 {
             "current".to_owned()
         } else {
-            let existing = old.as_ref().and_then(|cfg| {
+            let existing = old.and_then(|cfg| {
                 cfg.entries.iter().find(|e| {
                     e.name != "current"
                         && managed_current(&e.name)
@@ -855,88 +1123,134 @@ fn publish_toml(
         })
     };
     let selected = &entries[0];
-    let old_current = old.as_ref().and_then(|cfg| {
-        cfg.entry("current")
-            .filter(|e| matches_family(e))
-            .or_else(|| {
-                cfg.entries
-                    .iter()
-                    .filter(|e| managed_current(&e.name) && matches_family(e))
-                    .max_by(|a, b| {
-                        kernel_order(
-                            a.version.as_deref().unwrap_or(""),
-                            b.version.as_deref().unwrap_or(""),
-                        )
-                    })
-            })
-    });
     let same_payload = |a: &Entry, b: &Entry| a.kernel == b.kernel && a.initrds == b.initrds;
-    let previous = match old_current {
-        Some(old_current) if !same_payload(selected, old_current) => Some(old_current.clone()),
-        _ => old
-            .as_ref()
-            .and_then(|cfg| cfg.entry("previous"))
-            .filter(|e| matches_family(e) && !same_payload(selected, e))
-            .cloned()
-            .or_else(|| {
-                entries
-                    .iter()
-                    .skip(1)
-                    .find(|e| matches_family(e) && !same_payload(selected, e))
-                    .cloned()
-            }),
-    };
+    let mut previous = None;
+    let compatible_backup = recovery
+        .map(|(_, cfg)| cfg)
+        .filter(|cfg| old.is_some_and(|old| old.linux == cfg.linux));
+    let candidates = old
+        .into_iter()
+        .chain(compatible_backup)
+        .flat_map(|cfg| {
+            cfg.entry("current")
+                .into_iter()
+                .chain(cfg.entry("previous"))
+                .chain(
+                    cfg.entries
+                        .iter()
+                        .filter(|entry| entry.name != "current" && managed_current(&entry.name)),
+                )
+        })
+        .chain(entries.iter().skip(1));
+    for candidate in candidates {
+        if matches_family(candidate)
+            && !same_payload(selected, candidate)
+            && recovery_modules(root, &boot, candidate, policy.as_ref())?
+        {
+            previous = Some(candidate.clone());
+            break;
+        }
+    }
     if let Some(mut previous) = previous {
         previous.name = "previous".into();
         entries.push(previous);
     }
     // Keep explicit custom entries and a user's still-valid explicit menu
     // default. Managed primary aliases alone are rotated by the updater.
-    if let Some(cfg) = &old {
+    if let Some(cfg) = old {
         for entry in &cfg.entries {
-            if (!managed_current(&entry.name) && !managed_previous(&entry.name)
-                || entry.name == cfg.boot.default
-                    && !matches!(entry.name.as_str(), "current" | "previous"))
-                && !entries.iter().any(|e| e.name == entry.name)
-            {
+            let custom = !managed_current(&entry.name) && !managed_previous(&entry.name);
+            let explicit_default = entry.name == cfg.boot.default
+                && !matches!(entry.name.as_str(), "current" | "previous")
+                && recovery_modules(root, &boot, entry, policy.as_ref())?;
+            if (custom || explicit_default) && !entries.iter().any(|e| e.name == entry.name) {
                 entries.push(entry.clone());
             }
         }
     }
-    let root = format!("UUID={}", state.uuid);
+    let root_identity = format!("UUID={}", state.uuid);
     let text = match active {
-        Some(text) => replace_entries_for_root(text, &entries, &root, &state.filesystem)
-            .map_err(|e| e.to_string())?,
-        None => create(&root, &state.filesystem, &entries).map_err(|e| e.to_string())?,
+        Some((text, cfg)) => {
+            let default =
+                (!entries.iter().any(|entry| entry.name == cfg.boot.default)).then_some("current");
+            replace_entries_for_root_and_default(
+                text,
+                &entries,
+                &root_identity,
+                &state.filesystem,
+                default,
+            )
+            .map_err(|e| e.to_string())?
+        }
+        None => create(&root_identity, &state.filesystem, &entries).map_err(|e| e.to_string())?,
     };
-    validate_toml(boot, &text, state.firmware)?;
-    if let Some(old) = active {
-        let cfg = rustaller_boot_core::Config::parse(old).map_err(|e| e.to_string())?;
-        let mut recovery: Vec<_> = cfg
-            .entries
-            .iter()
-            .filter(|e| !managed_previous(&e.name))
-            .cloned()
-            .collect();
-        // The backup represents the complete older current set, not another
-        // chain of increasingly old previous generations. Preserve an explicit
-        // previous default as an alias of its independently bootable current.
-        if let Some(current) = cfg.entry("current") {
-            let mut previous = current.clone();
-            previous.name = "previous".into();
-            recovery.push(previous);
+    let cfg = validate_toml(&boot, &text, state.firmware)?;
+    let mut backup = None;
+    for (old_text, old_cfg) in active
+        .into_iter()
+        .chain(recovery)
+        .map(|doc| (&doc.0, &doc.1))
+        .chain(std::iter::once((&text, &cfg)))
+    {
+        let mut retained = Vec::new();
+        let mut available = std::collections::BTreeSet::new();
+        for entry in &old_cfg.entries {
+            let supported = recovery_modules(root, &boot, entry, policy.as_ref())?;
+            if supported {
+                available.insert(entry.name.as_str());
+            }
+            if supported || (!managed_current(&entry.name) && !managed_previous(&entry.name)) {
+                retained.push(entry.clone());
+            }
         }
-        if !recovery.iter().any(|e| e.name == cfg.boot.default)
-            && let Some(default) = cfg.entry(&cfg.boot.default)
+        if let Some(default) = [old_cfg.boot.default.as_str(), "current", "previous"]
+            .into_iter()
+            .find(|name| available.contains(name))
+            .or_else(|| available.into_iter().next())
         {
-            recovery.push(default.clone());
-        }
-        let backup = replace_entries_for_root(old, &recovery, &root, &state.filesystem)
+            // Carry one usable recovery default without accumulating older
+            // fallback aliases on each successive refresh.
+            retained.retain(|entry| !managed_previous(&entry.name) || entry.name == default);
+            let default = if retained.iter().any(|entry| entry.name == "current") {
+                default
+            } else {
+                // Every schema-1 document requires a current entry. Preserve
+                // the selected recovery payload when its old name was previous.
+                let mut current = old_cfg
+                    .entry(default)
+                    .ok_or("recovery default missing")?
+                    .clone();
+                current.name = "current".into();
+                retained.push(current);
+                if managed_previous(default) {
+                    retained.retain(|entry| entry.name != default);
+                    "current"
+                } else {
+                    default
+                }
+            };
+            let saved = replace_entries_for_root_and_default(
+                old_text,
+                &retained,
+                &root_identity,
+                &state.filesystem,
+                Some(default),
+            )
             .map_err(|e| e.to_string())?;
-        validate_toml(boot, &backup, state.firmware)?;
-        fat_replace(&boot.join(BACKUP_CONFIG), backup.as_bytes())?;
+            backup = Some(saved);
+            break;
+        }
     }
-    sync_directory(boot)?;
+    let backup = backup.ok_or("no complete recovery configuration")?;
+    let backup_cfg = validate_toml(&boot, &backup, state.firmware)?;
+    let mut digests = std::collections::BTreeMap::new();
+    let backup = record_integrity(&boot, &backup, &backup_cfg, &mut digests)?;
+    let text = record_integrity(&boot, &text, &cfg, &mut digests)?;
+    for document in [&text, &backup] {
+        rustaller_boot_core::Config::parse(document).map_err(|e| e.to_string())?;
+    }
+    sync_directory(&boot)?;
+    fat_replace(&boot.join(BACKUP_CONFIG), backup.as_bytes())?;
     fat_replace(&boot.join(NATIVE_CONFIG), text.as_bytes())
 }
 
@@ -947,19 +1261,38 @@ fn verify_loaders(root: &Path, mode: BootMode) -> Result<()> {
             .map_err(|e| e.to_string()),
     }
 }
-/// Linux EFI stub images are EFI applications that also carry the x86 Linux
-/// setup header. A random PE executable is not a bootable Linux generation.
-fn verify_kernel(path: &Path, mode: BootMode) -> Result<()> {
+fn verify_payloads(
+    path: &Path,
+    mode: BootMode,
+    cmdline_len: usize,
+    initrd_sizes: impl IntoIterator<Item = u64>,
+) -> Result<()> {
+    use rustaller_boot_core::{InitrdLayout, KERNEL_HEADER_BYTES, KernelMode, verify_linux_kernel};
     use std::io::Read;
-    let mut header = [0u8; 4096];
-    fs::File::open(path)
-        .and_then(|mut f| f.read_exact(&mut header))
-        .map_err(|_| "truncated Linux EFI stub")?;
-    if !rustaller_boot_core::valid_bzimage(&header) {
-        return Err("kernel is not a supported relocatable x86-64 bzImage".into());
+    let mut image = fs::File::open(path).map_err(|e| e.to_string())?;
+    let size = image.metadata().map_err(|e| e.to_string())?.len();
+    let mut header = [0u8; KERNEL_HEADER_BYTES];
+    image
+        .read_exact(&mut header)
+        .map_err(|e| format!("cannot read Linux setup header: {e}"))?;
+    let kernel = verify_linux_kernel(
+        &header,
+        size,
+        match mode {
+            BootMode::Bios => KernelMode::Bios,
+            BootMode::Efi => KernelMode::Efi,
+        },
+        cmdline_len,
+    )
+    .map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut stream = InitrdLayout::default();
+    for size in initrd_sizes {
+        stream.append(size).map_err(|e| e.to_string())?;
     }
-    if mode == BootMode::Efi && !rustaller_boot_core::valid_efi_stub(&header) {
-        return Err("kernel lacks x86-64 Linux EFI stub with LoadFile2 support".into());
+    if mode == BootMode::Bios {
+        kernel
+            .verify_bios_initrd(stream.size())
+            .map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -1032,9 +1365,7 @@ fn checked_source(root: &Path, path: &Path) -> Result<(PathBuf, u64)> {
     }
     validate_planned_file(&path).map_err(|e| e.to_string())?;
     let n = fs::metadata(&path).map_err(|e| e.to_string())?.len();
-    if n == 0 || n > 512 * 1024 * 1024 {
-        return Err("invalid kernel/initramfs length".into());
-    }
+    rustaller_boot_core::boot_payload_size(n).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok((path, n))
 }
 fn copy_generation(source: &Path, destination: &Path, size: u64) -> Result<()> {
@@ -1114,7 +1445,8 @@ fn cleanup_temporaries(boot: &Path) -> Result<()> {
     Ok(())
 }
 fn managed_generation(name: &str) -> bool {
-    name.strip_prefix("rustaller-")
+    name.to_ascii_lowercase()
+        .strip_prefix("rustaller-")
         .and_then(|s| s.split_once('-'))
         .is_some_and(|(pid, time)| {
             !pid.is_empty()
@@ -1131,7 +1463,7 @@ fn prune_old_generations(root: &Path, mode: BootMode) -> Result<()> {
             for entry in cfg.entries {
                 for path in std::iter::once(entry.kernel).chain(entry.initrds) {
                     if let Some(name) = path[1..].split('/').next() {
-                        retained.insert(name.to_owned());
+                        retained.insert(name.to_ascii_lowercase());
                     }
                 }
             }
@@ -1141,7 +1473,7 @@ fn prune_old_generations(root: &Path, mode: BootMode) -> Result<()> {
         let entry = entry.map_err(|e| e.to_string())?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if !managed_generation(&name) || retained.contains(name.as_ref()) {
+        if !managed_generation(&name) || retained.contains(&name.to_ascii_lowercase()) {
             continue;
         }
         if !entry.file_type().map_err(|e| e.to_string())?.is_dir() {
@@ -1180,20 +1512,41 @@ mod tests {
         test_support::Scratch,
     };
     fn kernel(d: &Scratch, path: &str, label: &str) {
-        let mut bytes = vec![0u8; 4096];
+        let mut bytes = vec![0u8; 4608];
         bytes[..2].copy_from_slice(b"MZ");
         bytes[60..64].copy_from_slice(&64u32.to_le_bytes());
         bytes[64..70].copy_from_slice(b"PE\0\0\x64\x86");
+        bytes[70..72].copy_from_slice(&1u16.to_le_bytes());
         bytes[84..86].copy_from_slice(&240u16.to_le_bytes());
+        bytes[86..88].copy_from_slice(&2u16.to_le_bytes());
         bytes[88..90].copy_from_slice(&0x20bu16.to_le_bytes());
+        bytes[104..108].copy_from_slice(&4096u32.to_le_bytes());
         bytes[132] = 1;
+        bytes[144..148].copy_from_slice(&8192u32.to_le_bytes());
+        bytes[148..152].copy_from_slice(&4096u32.to_le_bytes());
         bytes[156] = 10;
+        bytes[340..344].copy_from_slice(&4096u32.to_le_bytes());
+        bytes[344..348].copy_from_slice(&512u32.to_le_bytes());
+        bytes[348..352].copy_from_slice(&4096u32.to_le_bytes());
+        bytes[364..368].copy_from_slice(&0x2000_0000u32.to_le_bytes());
+        bytes[0x1f1] = 7;
+        bytes[0x1f4..0x1f8].copy_from_slice(&32u32.to_le_bytes());
         bytes[0x1fe..0x200].copy_from_slice(&[0x55, 0xaa]);
+        bytes[0x200..0x202].copy_from_slice(&[0xeb, 0x6a]);
         bytes[0x202..0x206].copy_from_slice(b"HdrS");
         bytes[0x206..0x208].copy_from_slice(&0x20cu16.to_le_bytes());
+        bytes[0x20e..0x210].copy_from_slice(&0x100u16.to_le_bytes());
         bytes[0x211] = 1;
+        bytes[0x22c..0x230].copy_from_slice(&0x37ff_ffffu32.to_le_bytes());
+        bytes[0x230..0x234].copy_from_slice(&0x20_0000u32.to_le_bytes());
         bytes[0x234] = 1;
         bytes[0x236] = 1;
+        bytes[0x238..0x23c].copy_from_slice(&2047u32.to_le_bytes());
+        bytes[0x248..0x24c].copy_from_slice(&64u32.to_le_bytes());
+        bytes[0x24c..0x250].copy_from_slice(&128u32.to_le_bytes());
+        bytes[0x258..0x260].copy_from_slice(&0x100_0000u64.to_le_bytes());
+        bytes[0x260..0x264].copy_from_slice(&0x20_0000u32.to_le_bytes());
+        bytes[0x300..0x30b].copy_from_slice(b"6.1-fixture");
         bytes.extend_from_slice(label.as_bytes());
         let path = d.0.join(path);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1206,6 +1559,7 @@ mod tests {
         kernel(&d, "boot/EFI/BOOT/BOOTX64.EFI", "loader");
         d.write("boot/initramfs-linux.img", "initramfs");
         d.write("boot/rustaller-1-1/initrd-0", "initramfs");
+        fixture_modules(&d, "6.1-fixture");
         d.write(
             "etc/rustaller/boot-state",
             "RUSTALLER-BOOT-1-EFI\n1234-abcd\nbtrfs\nabcd-5678\n",
@@ -1222,7 +1576,33 @@ mod tests {
         );
         d
     }
+    fn fixture_modules(d: &Scratch, release: &str) {
+        d.write(
+            &format!("usr/lib/modules/{release}/modules.dep"),
+            "kernel/test.ko:\n",
+        );
+        d.write(
+            &format!("usr/lib/modules/{release}/modules.builtin"),
+            "kernel/builtin.ko\n",
+        );
+    }
+
+    fn fixture_kernel_release(d: &Scratch, release: &str) {
+        let path = d.0.join("boot/vmlinuz-linux");
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[0x300..0x380].fill(0);
+        bytes[0x300..0x300 + release.len()].copy_from_slice(release.as_bytes());
+        fs::write(path, bytes).unwrap();
+        fixture_modules(d, release);
+    }
     fn mount_runner(d: &Scratch, free: u64) -> MockRunner {
+        mount_runner_with(d, free, [])
+    }
+    fn mount_runner_with(
+        d: &Scratch,
+        free: u64,
+        outputs: impl IntoIterator<Item = CommandOutput>,
+    ) -> MockRunner {
         let mut sector = vec![0; 512];
         sector[510..].copy_from_slice(&[0x55, 0xaa]);
         sector[36] = 8;
@@ -1232,10 +1612,83 @@ mod tests {
             CommandOutput::new(Some(0),format!("vfat {} abcd-5678 / /dev/vda1\n",d.0.join("boot").display()).into_bytes(),vec![]),
             CommandOutput::new(Some(0),sector,vec![]),
             CommandOutput::new(Some(0),format!("Filesystem 1024-blocks Used Available Capacity Mounted\n/dev/vda1 524288 100 {free} 1% /boot\n").into_bytes(),vec![]),
-        ])
+        ].into_iter().chain(outputs))
     }
     fn config(d: &Scratch) -> rustaller_boot_core::Config {
         rustaller_boot_core::Config::parse(&d.read("boot/rustaller/boot.toml")).unwrap()
+    }
+    #[test]
+    fn package_removal_keeps_older_supported_fallback_instead_of_just_replaced_kernel() {
+        let d = generation_fixture();
+        d.write("boot/initramfs-linux.img", "second initramfs");
+        fixture_kernel_release(&d, "6.2-fixture");
+        refresh(&mut mount_runner(&d, 500000), &d.0).unwrap();
+        let supported = config(&d).entry("previous").unwrap().clone();
+
+        fs::remove_dir_all(d.0.join("usr/lib/modules/6.2-fixture")).unwrap();
+        d.write("boot/initramfs-linux.img", "third initramfs");
+        fixture_kernel_release(&d, "6.3-fixture");
+        refresh(&mut mount_runner(&d, 500000), &d.0).unwrap();
+        assert_eq!(config(&d).entry("previous"), Some(&supported));
+        let backup =
+            rustaller_boot_core::Config::parse(&d.read("boot/rustaller/boot.toml.previous"))
+                .unwrap();
+        assert_eq!(backup.default_entry().kernel, supported.kernel);
+        verify(&d.0).unwrap();
+
+        fs::remove_dir_all(d.0.join("usr/lib/modules/6.1-fixture")).unwrap();
+        assert!(verify(&d.0).is_err());
+        refresh(&mut mount_runner(&d, 500000), &d.0).unwrap();
+        assert!(config(&d).entry("previous").is_none());
+        verify(&d.0).unwrap();
+    }
+
+    #[test]
+    fn checksum_detects_same_length_generation_damage() {
+        let d = generation_fixture();
+        refresh(&mut mount_runner(&d, 500000), &d.0).unwrap();
+        let initrd = config(&d).default_entry().initrds[0].clone();
+        fs::write(d.0.join("boot").join(&initrd[1..]), "damaged!!").unwrap();
+        let error = verify(&d.0).unwrap_err();
+        assert!(error.contains("checksum changed"), "{error}");
+    }
+    #[test]
+    fn recorded_driver_policy_checks_the_staged_initramfs_before_publication() {
+        let d = generation_fixture();
+        d.write(
+            "etc/rustaller/boot-drivers",
+            "RUSTALLER-BOOT-DRIVERS-1\nArch\ntest\nvfat\n",
+        );
+        d.write(
+            "usr/lib/modules/6.1-fixture/modules.builtin",
+            "kernel/vfat.ko\n",
+        );
+        d.write(
+            "usr/lib/modules/6.1-fixture/kernel/test.ko",
+            "module payload",
+        );
+        d.write("boot/initramfs-linux.img", "regenerated initramfs");
+        let active = d.read("boot/rustaller/boot.toml");
+        let mut runner =
+            mount_runner_with(&d, 500000, [CommandOutput::new(Some(0), vec![], vec![])]);
+        let error = refresh(&mut runner, &d.0).unwrap_err();
+        assert!(error.contains("lacks boot-critical module test"), "{error}");
+        let inspected = runner.calls().last().unwrap();
+        assert!(
+            inspected
+                .args
+                .last()
+                .unwrap()
+                .to_string_lossy()
+                .contains("/boot/rustaller-")
+        );
+        assert_eq!(d.read("boot/rustaller/boot.toml"), active);
+
+        let modules = b"usr/lib/modules/6.1-fixture/kernel/test.ko\n".to_vec();
+        let mut runner =
+            mount_runner_with(&d, 500000, [CommandOutput::new(Some(0), modules, vec![])]);
+        refresh(&mut runner, &d.0).unwrap();
+        assert_ne!(d.read("boot/rustaller/boot.toml"), active);
     }
     #[test]
     fn selected_family_stays_current_and_unrelated_updates_preserve_previous() {

@@ -425,6 +425,7 @@ dependencies = [
  "libc",
  "ratatui",
  "rustaller-boot-core",
+ "sha2",
 ]
 
 [[package]]

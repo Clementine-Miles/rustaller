@@ -2,6 +2,7 @@
 //! No swapon/swapoff is called: target native boot services activate its fstab.
 use super::configure::{ConfigurationError, validate_root};
 use super::configure::{read_config, validate_planned_file};
+use super::resources::SWAPFILE_FREE_RESERVE_MIB;
 use crate::command::{
     CommandError, CommandInput, CommandRunner, CommandSpec, OutputMode, run_checked,
 };
@@ -23,7 +24,10 @@ pub enum SwapfileError {
     Filesystem(io::Error),
     ExistingSwapfile,
     UnsupportedFilesystem,
-    InsufficientSpace,
+    InsufficientSpace {
+        required_mib: u64,
+        available_mib: u64,
+    },
     InvalidInventory,
 }
 impl std::fmt::Display for SwapfileError {
@@ -33,7 +37,10 @@ impl std::fmt::Display for SwapfileError {
             Self::Filesystem(e) => write!(f,"Cannot prepare target swapfile: {e}"),
             Self::ExistingSwapfile => f.write_str("Refusing to overwrite an existing swapfile or fstab entry"),
             Self::UnsupportedFilesystem => f.write_str("Target swapfile requires its own mounted root matching the selected XFS/ext4 filesystem"),
-            Self::InsufficientSpace => f.write_str("Target swapfile must leave at least 512 MiB of free disk space"),
+            Self::InsufficientSpace { required_mib, available_mib } => write!(
+                f,
+                "Target swapfile and free-space reserve require {required_mib} MiB (available: {available_mib} MiB)"
+            ),
             Self::InvalidInventory => f.write_str("Cannot verify target swapfile filesystem/free space"),
         }
     }
@@ -137,8 +144,12 @@ pub fn prepare_swapfile<R: CommandRunner>(
         .and_then(|line| line.split_whitespace().nth(3))
         .and_then(|s| s.parse().ok())
         .ok_or(SwapfileError::InvalidInventory)?;
-    if available < u64::from(mib) + 512 {
-        return Err(SwapfileError::InsufficientSpace);
+    let required_mib = u64::from(mib) + SWAPFILE_FREE_RESERVE_MIB;
+    if available < required_mib {
+        return Err(SwapfileError::InsufficientSpace {
+            required_mib,
+            available_mib: available,
+        });
     }
     let temporary = root.join(format!(
         ".rustaller-swap-{}-{}",

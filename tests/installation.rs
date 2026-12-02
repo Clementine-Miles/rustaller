@@ -54,13 +54,13 @@ mod live_preflight {
         let plan_path = scratch.0.join("install.plan");
         write_plan(&plan_path, Target::Arch);
         let mut runner = MockRunner::new([
-        CommandOutput::new(Some(0), b"x86_64\n".to_vec(), Vec::new()),
-        CommandOutput::new(
-            Some(0),
-            b" total used free shared buff/cache available\nMem: 2048 100 1000 0 948 1800\nSwap: 0 0 0\n".to_vec(),
-            Vec::new(),
-        ),
-    ]);
+            CommandOutput::new(Some(0), b"x86_64\n".to_vec(), Vec::new()),
+            CommandOutput::new(
+                Some(0),
+                b"MemTotal: 2048000 kB\nMemAvailable: 1800000 kB\nSwapTotal: 0 kB\n".to_vec(),
+                Vec::new(),
+            ),
+        ]);
         let validated =
             load_and_validate_plan_with_uid(&mut runner, &plan_path, rustaller::RUNTIME_VERSION, 0)
                 .unwrap();
@@ -69,8 +69,8 @@ mod live_preflight {
         assert_eq!(runner.calls().len(), 2);
         assert_eq!(runner.calls()[0].program, "uname");
         assert_eq!(runner.calls()[0].args, ["-m"]);
-        assert_eq!(runner.calls()[1].program, "free");
-        assert_eq!(runner.calls()[1].args, ["-m"]);
+        assert_eq!(runner.calls()[1].program, "cat");
+        assert_eq!(runner.calls()[1].args, ["/proc/meminfo"]);
     }
 
     #[test]
@@ -79,20 +79,20 @@ mod live_preflight {
         let plan_path = scratch.0.join("install.plan");
         write_plan(&plan_path, Target::Gentoo);
         let mut runner = MockRunner::new([
-        CommandOutput::new(Some(0), b"x86_64\n".to_vec(), Vec::new()),
-        CommandOutput::new(
-            Some(0),
-            b" total used free shared buff/cache available\nMem: 2047 100 1000 0 947 1800\nSwap: 0 0 0\n".to_vec(),
-            Vec::new(),
-        ),
-    ]);
+            CommandOutput::new(Some(0), b"x86_64\n".to_vec(), Vec::new()),
+            CommandOutput::new(
+                Some(0),
+                b"MemTotal: 2097152 kB\nMemAvailable: 262144 kB\nSwapTotal: 2097152 kB\n".to_vec(),
+                Vec::new(),
+            ),
+        ]);
         assert!(matches!(
             load_and_validate_plan_with_uid(&mut runner, &plan_path, rustaller::RUNTIME_VERSION, 0),
-            Err(LivePreflightError::InsufficientRam(_))
+            Err(LivePreflightError::MemoryBudget(_))
         ));
         assert_eq!(runner.calls().len(), 2);
         assert_eq!(runner.calls()[0].program, "uname");
-        assert_eq!(runner.calls()[1].program, "free");
+        assert_eq!(runner.calls()[1].program, "cat");
         assert!(!plan_path.exists());
     }
 

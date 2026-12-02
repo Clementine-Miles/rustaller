@@ -1,6 +1,6 @@
 //! Linux EFI stub v1+ asks for one initrd via a vendor media device path.
 use alloc::vec::Vec;
-use core::{ffi::c_void, ptr};
+use core::{ffi::c_void, mem::MaybeUninit, ptr};
 use uefi::{
     Handle, Identify, Result, Status, boot, guid,
     proto::device_path::{
@@ -58,8 +58,9 @@ pub fn with_provider(bytes: Vec<u8>, start: impl FnOnce() -> Result<()>) -> Resu
         interface: LoadFile2Protocol { load_file: load },
         bytes,
     };
-    let mut storage = Vec::new();
-    let path = DevicePathBuilder::with_vec(&mut storage)
+    // Four bytes for each node header and 16 for the vendor GUID.
+    let mut storage = [MaybeUninit::uninit(); 24];
+    let path = DevicePathBuilder::with_buf(&mut storage)
         .push(&Vendor {
             vendor_guid: guid!("5568e427-68fc-4f3d-ac74-ca555231cc68"),
             vendor_defined_data: &[],
@@ -67,7 +68,7 @@ pub fn with_provider(bytes: Vec<u8>, start: impl FnOnce() -> Result<()>) -> Resu
         .and_then(|b| b.finalize())
         .map_err(|_| Status::BAD_BUFFER_SIZE)?;
     let dp = path.as_ffi_ptr().cast();
-    let interface = ptr::addr_of!(provider.interface).cast();
+    let interface = ptr::from_ref(&provider).cast();
     // Both protocol objects and this image's callback code remain resident
     // across StartImage. Unregister in reverse order before returning.
     let handle = unsafe { boot::install_protocol_interface(None, &DevicePath::GUID, dp) }?;

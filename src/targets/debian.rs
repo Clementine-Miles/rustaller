@@ -7,14 +7,18 @@ use crate::model::{InstallPlan, PlanError, Target};
 use crate::postinstall::required_kernel;
 use std::fmt;
 use std::fs;
-use std::io;
+use std::io::{self, BufRead, BufReader};
 use std::path::Path;
+use std::time::Duration;
+
+const ARCHIVE_KEYRING: &str = "/usr/share/keyrings/debian-archive-keyring.gpg";
 
 #[derive(Debug)]
 pub enum DebianError {
     InvalidCodename,
     InvalidArchive,
     UnavailableKernel,
+    MissingPackages(Vec<String>),
     Command(CommandError),
     Filesystem(io::Error),
 }
@@ -25,6 +29,7 @@ impl fmt::Display for DebianError {
             Self::InvalidCodename => f.write_str("Invalid Debian stable codename."),
             Self::InvalidArchive => f.write_str("Invalid Debian archive URL."),
             Self::UnavailableKernel => f.write_str("Selected Debian kernel package or initramfs dependencies are unavailable in this release."),
+            Self::MissingPackages(packages) => write!(f, "Authenticated Debian base archive lacks required amd64 packages: {}", packages.join(", ")),
             Self::Command(error) => write!(f, "Debian: {error}"),
             Self::Filesystem(error) => write!(f, "Debian configuration write failed: {error}"),
         }
@@ -100,6 +105,111 @@ pub fn apt_package_list_for_plan(
     Ok(packages)
 }
 
+/// Authenticate the selected base archive with the same keyring and native
+/// release script as bootstrap, without downloading or unpacking any debs.
+/// debootstrap's resolver is narrower than the target's eventual APT solver.
+pub(super) fn prepare_packages(
+    runner: &mut impl CommandRunner,
+    work: &Path,
+    codename: &str,
+    packages: &[String],
+) -> Result<(), DebianError> {
+    let directory = work.join("debian-index-check");
+    fs::create_dir(&directory).map_err(DebianError::Filesystem)?;
+    let result = (|| {
+        bootstrap_checked(runner, &directory, work, codename, Some(packages))?;
+        let lists = directory.join("var/lib/apt/lists");
+        let mut missing = packages
+            .iter()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>();
+        for entry in fs::read_dir(lists).map_err(DebianError::Filesystem)? {
+            let entry = entry.map_err(DebianError::Filesystem)?;
+            if !entry.file_name().to_string_lossy().ends_with("_Packages")
+                || !entry
+                    .file_type()
+                    .map_err(DebianError::Filesystem)?
+                    .is_file()
+            {
+                continue;
+            }
+            let input = fs::File::open(entry.path()).map_err(DebianError::Filesystem)?;
+            for line in BufReader::new(input).lines() {
+                let line = line.map_err(DebianError::Filesystem)?;
+                if let Some(package) = line.strip_prefix("Package: ") {
+                    missing.remove(package);
+                }
+            }
+        }
+        if missing.is_empty() {
+            Ok(())
+        } else {
+            Err(DebianError::MissingPackages(missing.into_iter().collect()))
+        }
+    })();
+    let cleanup = fs::remove_dir_all(&directory).map_err(DebianError::Filesystem);
+    result.and(cleanup)
+}
+
+pub(super) fn bootstrap_checked(
+    runner: &mut impl CommandRunner,
+    root: &Path,
+    work: &Path,
+    codename: &str,
+    probe: Option<&[String]>,
+) -> Result<(), DebianError> {
+    validate_codename(codename)?;
+    if !Path::new(ARCHIVE_KEYRING).is_file() {
+        return Err(DebianError::Filesystem(io::Error::other(
+            "authenticated Debian archive keyring is missing",
+        )));
+    }
+    let mut args = vec![
+        "--arch=amd64".into(),
+        "--variant=minbase".into(),
+        "--force-check-gpg".into(),
+        format!("--keyring={ARCHIVE_KEYRING}").into(),
+    ];
+    if let Some(packages) = probe {
+        args.extend([
+            "--print-debs".into(),
+            "--keep-debootstrap-dir".into(),
+            format!("--include={}", packages.join(",")).into(),
+        ]);
+    } else {
+        args.push("--include=ca-certificates".into());
+    }
+    args.extend([
+        codename.into(),
+        root.as_os_str().to_owned(),
+        DEFAULT_ARCHIVE.into(),
+    ]);
+    let phase = if probe.is_some() {
+        "debian-prewipe-authenticate-and-resolve-base-archive"
+    } else {
+        "debian-verified-minbase"
+    };
+    let deadline = if probe.is_some() { 10 * 60 } else { 2 * 3600 };
+    let mut bootstrap =
+        super::install::command("debootstrap", args, phase).deadline(Duration::from_secs(deadline));
+    if Path::new(super::install::LIVE_TRANSPORT_CA).is_file() {
+        let wgetrc = work.join("debootstrap-wgetrc");
+        crate::fsutil::atomic_replace(
+            &wgetrc,
+            format!("ca_certificate = {}\n", super::install::LIVE_TRANSPORT_CA).as_bytes(),
+            0o600,
+        )?;
+        bootstrap = bootstrap.env("WGETRC", wgetrc);
+    }
+    run_checked(runner, &bootstrap).map_err(DebianError::Command)
+}
+
+impl From<io::Error> for DebianError {
+    fn from(error: io::Error) -> Self {
+        Self::Filesystem(error)
+    }
+}
+
 /// Configure native Debian kernel and initramfs scripts for regular files on
 /// FAT32. Preserve unrelated settings; enforce one unambiguous assignment.
 pub fn configure_fat32_boot(root: &Path) -> Result<(), DebianError> {
@@ -142,6 +252,8 @@ pub fn install_apt_packages<R: CommandRunner>(
             root.as_os_str(),
             std::ffi::OsStr::new("apt-get"),
             std::ffi::OsStr::new("update"),
+            std::ffi::OsStr::new("-o"),
+            std::ffi::OsStr::new("APT::Update::Error-Mode=any"),
         ],
     )
     .phase("debian-apt-update")
@@ -167,38 +279,24 @@ pub fn install_apt_packages<R: CommandRunner>(
     {
         return Err(DebianError::UnavailableKernel);
     }
-    run_checked(
-        runner,
-        &CommandSpec::new(
-            "chroot",
-            [
-                root.as_os_str(),
-                std::ffi::OsStr::new("apt-get"),
-                std::ffi::OsStr::new("--simulate"),
-                std::ffi::OsStr::new("install"),
-                std::ffi::OsStr::new("--no-install-recommends"),
-                std::ffi::OsStr::new(kernel),
-                std::ffi::OsStr::new("initramfs-tools"),
-            ],
-        )
-        .phase("debian-kernel-availability")
-        .env("DEBIAN_FRONTEND", "noninteractive")
-        .stdin(CommandInput::Null)
-        .stdout_mode(OutputMode::Stream)
-        .stderr_mode(OutputMode::Stream),
-    )
-    .map_err(|_| DebianError::UnavailableKernel)?;
-
     let mut args = vec![
         root.as_os_str().to_owned(),
         "apt-get".into(),
         "install".into(),
-        "-y".into(),
         "--no-install-recommends".into(),
     ];
     args.extend(packages.iter().map(Into::into));
+    let mut simulation = args.clone();
+    simulation.insert(2, "--simulate".into());
+    run_checked(
+        runner,
+        &super::install::command("chroot", simulation, "debian-resolve-target-packages"),
+    )
+    .map_err(DebianError::Command)?;
+    args.insert(3, "-y".into());
     let install = CommandSpec::new("chroot", args)
         .phase("debian-apt-install")
+        .deadline(Duration::from_secs(2 * 3600))
         .env("DEBIAN_FRONTEND", "noninteractive")
         .stdin(CommandInput::Null)
         .stdout_mode(OutputMode::Stream)
@@ -215,7 +313,7 @@ pub fn bootstrap_rootfs<R: CommandRunner>(
     validate_codename(codename)?;
     let archive = archive.unwrap_or(DEFAULT_ARCHIVE);
     validate_archive(archive)?;
-    let apk_add = CommandSpec::new("apk", ["add", "debootstrap"])
+    let apk_add = CommandSpec::new("apk", ["add", "debootstrap", "debian-archive-keyring"])
         .phase("debian-bootstrap-prerequisite")
         .stdin(CommandInput::Null)
         .stdout_mode(OutputMode::Stream)
@@ -228,10 +326,13 @@ pub fn bootstrap_rootfs<R: CommandRunner>(
             "--arch=amd64",
             "--variant=minbase",
             "--include=ca-certificates",
+            "--force-check-gpg",
+            &format!("--keyring={ARCHIVE_KEYRING}"),
             codename,
         ],
     )
     .phase("debian-bootstrap")
+    .deadline(Duration::from_secs(2 * 3600))
     .cwd("/")
     .stdin(CommandInput::Null)
     .stdout_mode(OutputMode::Stream)

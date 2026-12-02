@@ -128,20 +128,41 @@ mod generations {
 
     const CONFIG: &str = "boot/rustaller/boot.toml";
     fn write_kernel(d: &Scratch, path: &str, label: &str) {
-        let mut bytes = vec![0u8; 4096];
+        let mut bytes = vec![0u8; 4608];
         bytes[0..2].copy_from_slice(b"MZ");
         bytes[60..64].copy_from_slice(&64u32.to_le_bytes());
         bytes[64..70].copy_from_slice(b"PE\0\0\x64\x86");
+        bytes[70..72].copy_from_slice(&1u16.to_le_bytes());
         bytes[84..86].copy_from_slice(&240u16.to_le_bytes());
+        bytes[86..88].copy_from_slice(&2u16.to_le_bytes());
         bytes[88..90].copy_from_slice(&0x20bu16.to_le_bytes());
+        bytes[104..108].copy_from_slice(&4096u32.to_le_bytes());
         bytes[132] = 1;
+        bytes[144..148].copy_from_slice(&8192u32.to_le_bytes());
+        bytes[148..152].copy_from_slice(&4096u32.to_le_bytes());
         bytes[156] = 10;
+        bytes[340..344].copy_from_slice(&4096u32.to_le_bytes());
+        bytes[344..348].copy_from_slice(&512u32.to_le_bytes());
+        bytes[348..352].copy_from_slice(&4096u32.to_le_bytes());
+        bytes[364..368].copy_from_slice(&0x2000_0000u32.to_le_bytes());
+        bytes[0x1f1] = 7;
+        bytes[0x1f4..0x1f8].copy_from_slice(&32u32.to_le_bytes());
         bytes[0x1fe..0x200].copy_from_slice(&[0x55, 0xaa]);
+        bytes[0x200..0x202].copy_from_slice(&[0xeb, 0x6a]);
         bytes[0x202..0x206].copy_from_slice(b"HdrS");
         bytes[0x206..0x208].copy_from_slice(&0x20cu16.to_le_bytes());
+        bytes[0x20e..0x210].copy_from_slice(&0x100u16.to_le_bytes());
         bytes[0x211] = 1;
+        bytes[0x22c..0x230].copy_from_slice(&0x37ff_ffffu32.to_le_bytes());
+        bytes[0x230..0x234].copy_from_slice(&0x20_0000u32.to_le_bytes());
         bytes[0x234] = 1;
         bytes[0x236] = 1;
+        bytes[0x238..0x23c].copy_from_slice(&2047u32.to_le_bytes());
+        bytes[0x248..0x24c].copy_from_slice(&64u32.to_le_bytes());
+        bytes[0x24c..0x250].copy_from_slice(&128u32.to_le_bytes());
+        bytes[0x258..0x260].copy_from_slice(&0x100_0000u64.to_le_bytes());
+        bytes[0x260..0x264].copy_from_slice(&0x20_0000u32.to_le_bytes());
+        bytes[0x300..0x30b].copy_from_slice(b"6.1-fixture");
         bytes.extend_from_slice(label.as_bytes());
         let path = d.0.join(path);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -153,6 +174,14 @@ mod generations {
         d.write("boot/initramfs-linux.img", "initramfs");
         write_kernel(&d, "boot/rustaller-1-1/kernel-0", "original");
         d.write("boot/rustaller-1-1/initrd-0", "original-initrd");
+        d.write(
+            "usr/lib/modules/6.1-fixture/modules.dep",
+            "kernel/test.ko:\n",
+        );
+        d.write(
+            "usr/lib/modules/6.1-fixture/modules.builtin",
+            "kernel/builtin.ko\n",
+        );
         d.write(
             CONFIG,
             &rustaller_boot_core::create("UUID=1234-abcd", "btrfs", &[entry()]).unwrap(),
@@ -190,6 +219,21 @@ mod generations {
             ]);
             assert!(verify_mount(&mut runner, &d.0, "abcd-5678").is_err());
         }
+    }
+    #[test]
+    fn rejects_oversize_initrd_stream_before_publication() {
+        let d = fixture();
+        let active = d.read(CONFIG);
+        d.write("boot/intel-ucode.img", "end");
+        fs::OpenOptions::new()
+            .write(true)
+            .open(d.0.join("boot/initramfs-linux.img"))
+            .unwrap()
+            .set_len(u64::from(rustaller_boot_core::MAX_BOOT_PAYLOAD_BYTES - 3))
+            .unwrap();
+        let error = refresh(&mut runner(&d, 500000), &d.0).unwrap_err();
+        assert!(error.contains("aggregate initrd"), "{error}");
+        assert_eq!(d.read(CONFIG), active);
     }
     #[test]
     fn refresh_keeps_previous_generation_until_complete_publication_and_supports_updates() {
@@ -476,7 +520,7 @@ mod generations {
             if let Some(config) = generator_config {
                 assert!(d.read(config).contains("check || exit 1"));
                 assert!(
-                    std::process::Command::new("sh")
+                    std::process::Command::new(if target == Target::Arch { "bash" } else { "sh" })
                         .args(["-n"])
                         .arg(d.0.join(config))
                         .status()
@@ -485,6 +529,7 @@ mod generations {
                 );
             }
             if target == Target::Arch {
+                assert!(d.read("etc/mkinitcpio.conf").contains("!= autodetect"));
                 assert!(
                     d.read("etc/pacman.d/hooks/00-rustaller-boot-mount.hook")
                         .contains("AbortOnFail")

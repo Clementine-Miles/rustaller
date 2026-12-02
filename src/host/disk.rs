@@ -352,39 +352,6 @@ fn pci_function(value: &str) -> bool {
         if hex(domain, 4) && hex(bus, 2) && hex(slot, 2) && hex(function, 1))
 }
 
-#[cfg(test)]
-mod binding_tests {
-    use super::*;
-
-    #[test]
-    fn topology_discards_linux_enumeration_and_distinguishes_ports() {
-        let slot = |suffix: &str| PathBuf::from("/sys/devices/pci0000:00").join(suffix);
-        let original = slot("0000:00:04.0/virtio2/block/vda");
-        let renamed = slot("0000:00:04.0/virtio7/block/vdb");
-        let different = slot("0000:00:05.0/virtio2/block/vda");
-        assert_eq!(
-            stable_topology(&original, ""),
-            "pci0000:00/0000:00:04.0/virtio-blk"
-        );
-        assert_eq!(
-            stable_topology(&original, ""),
-            stable_topology(&renamed, "")
-        );
-        assert_ne!(
-            stable_topology(&original, ""),
-            stable_topology(&different, "")
-        );
-        assert!(stable_topology(Path::new("/sys/devices/virtual/block/loop0"), "").is_empty());
-
-        let disk = slot("0000:00:09.0/nvme/nvme2/nvme2n1");
-        assert_eq!(
-            stable_topology(&disk, "3"),
-            "pci0000:00/0000:00:09.0/nvme:3"
-        );
-        assert!(stable_topology(&disk, "").is_empty());
-    }
-}
-
 pub fn validate_target_disk_path(path: &Path) -> Result<(), DiskError> {
     let under_dev = path.is_absolute()
         && path.components().next() == Some(Component::RootDir)
@@ -543,4 +510,37 @@ fn valid_disk_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+}
+
+#[cfg(test)]
+mod binding_tests {
+    use super::*;
+
+    #[test]
+    fn topology_discards_linux_enumeration_and_distinguishes_ports() {
+        let slot = |suffix: &str| PathBuf::from("/sys/devices/pci0000:00").join(suffix);
+        let original = slot("0000:00:04.0/virtio2/block/vda");
+        let renamed = slot("0000:00:04.0/virtio7/block/vdb");
+        let different = slot("0000:00:05.0/virtio2/block/vda");
+        assert_eq!(
+            stable_topology(&original, ""),
+            "pci0000:00/0000:00:04.0/virtio-blk"
+        );
+        assert_eq!(
+            stable_topology(&original, ""),
+            stable_topology(&renamed, "")
+        );
+        assert_ne!(
+            stable_topology(&original, ""),
+            stable_topology(&different, "")
+        );
+        assert!(stable_topology(Path::new("/sys/devices/virtual/block/loop0"), "").is_empty());
+
+        let disk = slot("0000:00:09.0/nvme/nvme2/nvme2n1");
+        assert_eq!(
+            stable_topology(&disk, "3"),
+            "pci0000:00/0000:00:09.0/nvme:3"
+        );
+        assert!(stable_topology(&disk, "").is_empty());
+    }
 }

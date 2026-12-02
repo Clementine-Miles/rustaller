@@ -40,12 +40,29 @@ pub fn replace_entries_for_root(
     root: &str,
     rootfstype: &str,
 ) -> Result<String, Error> {
+    replace_entries_for_root_and_default(text, entries, root, rootfstype, None)
+}
+
+/// Repair the recovery default when a native package removed its module tree.
+pub fn replace_entries_for_root_and_default(
+    text: &str,
+    entries: &[Entry],
+    root: &str,
+    rootfstype: &str,
+    default: Option<&str>,
+) -> Result<String, Error> {
     Config::parse(text)?;
     let mut doc = text
         .parse::<DocumentMut>()
         .map_err(|_| Error("cannot edit boot.toml"))?;
     string_value(&mut doc["linux"]["root"], root);
     string_value(&mut doc["linux"]["rootfstype"], rootfstype);
+    if let Some(default) = default {
+        if !doc.contains_key("boot") {
+            doc["boot"] = Item::Table(Table::new());
+        }
+        string_value(&mut doc["boot"]["default"], default);
+    }
     publish(doc, entries)
 }
 fn string_value(item: &mut Item, text: &str) {

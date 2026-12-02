@@ -77,7 +77,7 @@ mod preflight {
         assert_eq!(parse_lshw_memory("System Memory 8GiB\n"), Some(8192));
         assert_eq!(
             parse_memtotal_fallback("MemTotal:       524288 kB\n"),
-            Some(580)
+            Some(512)
         );
     }
 

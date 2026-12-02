@@ -1,10 +1,21 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{OsStr, OsString};
+use std::fs::File;
 use std::io::{self, Read, Write};
+use std::os::fd::{AsFd, AsRawFd};
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::thread::{self, JoinHandle};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread;
 use std::time::{Duration, Instant};
+
+const DEFAULT_DEADLINE: Duration = Duration::from_secs(30 * 60);
+const DEFAULT_CAPTURE_LIMIT: usize = 4 * 1024 * 1024;
+const CHECK_INTERVAL: Duration = Duration::from_millis(10);
+const CANCEL_INTERVAL: Duration = Duration::from_millis(100);
+const TERMINATION_GRACE: Duration = Duration::from_millis(500);
 
 /// Common native Live defaults. Callers retain distro-specific environment,
 /// errors and retries.
@@ -61,6 +72,108 @@ pub enum OutputMode {
     Discard,
 }
 
+/// A cheap cancellation check that can be shared across commands and
+/// pipelines. Return true if the operation should stop.
+#[derive(Clone)]
+pub struct Cancellation(Arc<dyn Fn() -> io::Result<bool> + Send + Sync>);
+
+impl Cancellation {
+    pub fn new(check: impl Fn() -> io::Result<bool> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(check))
+    }
+
+    fn check(&self) -> io::Result<()> {
+        if (self.0)()? {
+            return Err(ExecutionFailure::Cancelled.into());
+        }
+        Ok(())
+    }
+}
+
+impl PartialEq for Cancellation {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for Cancellation {}
+
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+static INTERRUPT_SCOPE: Mutex<()> = Mutex::new(());
+
+/// Convert worker interrupts to a cancellation request while an install is
+/// active. The handler only records a flag, leaving termination and cleanup
+/// to the normal install flow.
+pub(crate) struct CommandInterrupts {
+    previous_term: libc::sigaction,
+    previous_int: libc::sigaction,
+    _scope: MutexGuard<'static, ()>,
+}
+
+extern "C" fn record_interrupt(_: libc::c_int) {
+    INTERRUPTED.store(true, Ordering::Relaxed);
+}
+
+impl CommandInterrupts {
+    pub(crate) fn install() -> io::Result<Self> {
+        let scope = INTERRUPT_SCOPE
+            .try_lock()
+            .map_err(|_| io::Error::other("command interrupt handler is already active"))?;
+        INTERRUPTED.store(false, Ordering::Relaxed);
+        // SAFETY: sigaction accepts initialized storage, and the installed
+        // handler only writes a lock-free atomic flag.
+        let (previous_term, previous_int) = unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = record_interrupt as *const () as libc::sighandler_t;
+            action.sa_flags = libc::SA_RESTART;
+            libc::sigemptyset(&mut action.sa_mask);
+            let mut previous_term = std::mem::zeroed();
+            let mut previous_int = std::mem::zeroed();
+            if libc::sigaction(libc::SIGTERM, &action, &mut previous_term) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::sigaction(libc::SIGINT, &action, &mut previous_int) != 0 {
+                let error = io::Error::last_os_error();
+                libc::sigaction(libc::SIGTERM, &previous_term, std::ptr::null_mut());
+                return Err(error);
+            }
+            (previous_term, previous_int)
+        };
+        Ok(Self {
+            previous_term,
+            previous_int,
+            _scope: scope,
+        })
+    }
+
+    pub(crate) fn requested(&self) -> bool {
+        INTERRUPTED.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn cancellation(&self) -> Cancellation {
+        Cancellation::new(|| Ok(INTERRUPTED.load(Ordering::Relaxed)))
+    }
+}
+
+impl Drop for CommandInterrupts {
+    fn drop(&mut self) {
+        // SAFETY: these are the dispositions captured for the same signals.
+        unsafe {
+            libc::sigaction(libc::SIGINT, &self.previous_int, std::ptr::null_mut());
+            libc::sigaction(libc::SIGTERM, &self.previous_term, std::ptr::null_mut());
+        }
+    }
+}
+
+#[derive(Clone)]
+struct FileOutput(Arc<File>);
+
+impl PartialEq for FileOutput {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for FileOutput {}
+
 #[derive(Clone, Eq, PartialEq)]
 pub struct CommandSpec {
     pub phase: String,
@@ -74,6 +187,12 @@ pub struct CommandSpec {
     // Only the target swapfile allocator can grant this exact mkswap invocation.
     target_swapfile: Option<PathBuf>,
     inspection_limits: bool,
+    deadline: Duration,
+    idle_timeout: Option<Duration>,
+    capture_limit: usize,
+    cancellation: Vec<Cancellation>,
+    stdout_file: Option<FileOutput>,
+    foreground_terminal: bool,
 }
 
 impl CommandSpec {
@@ -96,6 +215,12 @@ impl CommandSpec {
             stderr_mode: OutputMode::Stream,
             target_swapfile: None,
             inspection_limits: false,
+            deadline: DEFAULT_DEADLINE,
+            idle_timeout: None,
+            capture_limit: DEFAULT_CAPTURE_LIMIT,
+            cancellation: Vec::new(),
+            stdout_file: None,
+            foreground_terminal: false,
         }
     }
 
@@ -122,6 +247,7 @@ impl CommandSpec {
 
     pub fn stdout_mode(mut self, mode: OutputMode) -> Self {
         self.stdout_mode = mode;
+        self.stdout_file = None;
         self
     }
 
@@ -130,12 +256,61 @@ impl CommandSpec {
         self
     }
 
+    pub fn deadline(mut self, deadline: Duration) -> Self {
+        self.deadline = deadline;
+        self
+    }
+
+    /// Require activity on captured output or piped stdin within this period.
+    /// Directly inherited terminal output is intentionally unobserved.
+    pub fn idle_timeout(mut self, timeout: Duration) -> Self {
+        self.idle_timeout = Some(timeout);
+        self
+    }
+
+    /// Maximum combined bytes of captured stdout and stderr for an invocation.
+    pub fn capture_limit(mut self, bytes: usize) -> Self {
+        self.capture_limit = bytes;
+        self
+    }
+
+    pub fn cancel_with(mut self, cancellation: &Cancellation) -> Self {
+        self.cancellation.push(cancellation.clone());
+        self
+    }
+
+    /// Stream stdout directly into an already opened regular file. The
+    /// descriptor is duplicated so no pathname needs to be reopened.
+    pub fn stdout_file(mut self, file: &File) -> io::Result<Self> {
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "command output requires a regular file",
+            ));
+        }
+        self.stdout_file = Some(FileOutput(Arc::new(file.try_clone()?)));
+        self.stdout_mode = OutputMode::Stream;
+        Ok(self)
+    }
+
+    /// Keep a trusted interactive utility in the caller's foreground process
+    /// group so it can prompt on /dev/tty. Only that child can be signaled.
+    pub(crate) fn foreground_terminal(mut self) -> Self {
+        self.foreground_terminal = true;
+        self
+    }
+
     /// Optional diagnostics must never inherit terminal input, stream private
     /// output, allocate unbounded buffers, or delay the installer indefinitely.
     pub fn inspection_limits(mut self) -> Self {
         self.inspection_limits = true;
+        self.deadline = Duration::from_secs(2);
+        self.idle_timeout = None;
+        self.capture_limit = 64 * 1024;
+        self.foreground_terminal = false;
         self.stdin = CommandInput::Null;
         self.stdout_mode = OutputMode::Capture;
+        self.stdout_file = None;
         self.stderr_mode = OutputMode::Discard;
         self
     }
@@ -162,6 +337,10 @@ impl std::fmt::Debug for CommandSpec {
             .field("stdin", &self.stdin)
             .field("stdout_mode", &self.stdout_mode)
             .field("stderr_mode", &self.stderr_mode)
+            .field("deadline", &self.deadline)
+            .field("idle_timeout", &self.idle_timeout)
+            .field("capture_limit", &self.capture_limit)
+            .field("stdout_file", &self.stdout_file.is_some())
             .finish()
     }
 }
@@ -195,6 +374,39 @@ pub trait CommandRunner {
     fn run_pipeline(&mut self, commands: &[CommandSpec]) -> io::Result<PipelineOutput>;
 }
 
+/// Apply one lifecycle probe to all commands in a preparation phase.
+pub(crate) struct CancellableRunner<'a, R> {
+    runner: &'a mut R,
+    cancellation: Cancellation,
+}
+
+impl<'a, R> CancellableRunner<'a, R> {
+    pub(crate) fn new(runner: &'a mut R, cancellation: Cancellation) -> Self {
+        Self {
+            runner,
+            cancellation,
+        }
+    }
+}
+
+impl<R: CommandRunner> CommandRunner for CancellableRunner<'_, R> {
+    fn run(&mut self, command: &CommandSpec) -> io::Result<CommandOutput> {
+        self.cancellation.check()?;
+        self.runner
+            .run(&command.clone().cancel_with(&self.cancellation))
+    }
+
+    fn run_pipeline(&mut self, commands: &[CommandSpec]) -> io::Result<PipelineOutput> {
+        self.cancellation.check()?;
+        let commands = commands
+            .iter()
+            .cloned()
+            .map(|command| command.cancel_with(&self.cancellation))
+            .collect::<Vec<_>>();
+        self.runner.run_pipeline(&commands)
+    }
+}
+
 /// Apply diagnostic limits even when reusing strict inventory collectors.
 pub struct InspectionRunner<'a, R>(pub &'a mut R);
 
@@ -216,10 +428,49 @@ pub enum CommandError {
         program: OsString,
         error: io::Error,
     },
+    Execution {
+        program: OsString,
+        error: io::Error,
+    },
     Failed {
         program: OsString,
         status: Option<i32>,
     },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExecutionFailure {
+    Deadline,
+    IdleTimeout,
+    Cancelled,
+    CaptureLimit { bytes: usize },
+    CaptureAllocation,
+}
+
+impl std::fmt::Display for ExecutionFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Deadline => f.write_str("execution deadline exceeded"),
+            Self::IdleTimeout => f.write_str("command I/O idle timeout exceeded"),
+            Self::Cancelled => f.write_str("operation cancelled"),
+            Self::CaptureLimit { bytes } => write!(f, "captured output exceeds {bytes} bytes"),
+            Self::CaptureAllocation => f.write_str("not enough memory to capture command output"),
+        }
+    }
+}
+
+impl std::error::Error for ExecutionFailure {}
+
+impl From<ExecutionFailure> for io::Error {
+    fn from(failure: ExecutionFailure) -> Self {
+        let kind = match failure {
+            ExecutionFailure::Deadline | ExecutionFailure::IdleTimeout => io::ErrorKind::TimedOut,
+            ExecutionFailure::Cancelled => io::ErrorKind::Interrupted,
+            ExecutionFailure::CaptureLimit { .. } => io::ErrorKind::InvalidData,
+            ExecutionFailure::CaptureAllocation => io::ErrorKind::OutOfMemory,
+        };
+        Self::new(kind, failure)
+    }
 }
 
 impl std::fmt::Display for CommandError {
@@ -231,6 +482,9 @@ impl std::fmt::Display for CommandError {
                     "Cannot start command {}: {error}",
                     program.to_string_lossy()
                 )
+            }
+            Self::Execution { program, error } => {
+                write!(f, "Command {}: {error}", program.to_string_lossy())
             }
             Self::Failed { program, status } => write!(
                 f,
@@ -244,7 +498,7 @@ impl std::fmt::Display for CommandError {
 impl std::error::Error for CommandError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Start { error, .. } => Some(error),
+            Self::Start { error, .. } | Self::Execution { error, .. } => Some(error),
             Self::Failed { .. } => None,
         }
     }
@@ -256,6 +510,38 @@ pub fn run_checked<R: CommandRunner>(
     command: &CommandSpec,
 ) -> Result<(), CommandError> {
     checked_output(runner, command).map(|_| ())
+}
+
+/// Require every stage of a connected pipeline to exit successfully.
+pub fn run_pipeline_checked<R: CommandRunner>(
+    runner: &mut R,
+    commands: &[CommandSpec],
+) -> Result<PipelineOutput, CommandError> {
+    let pipeline = OsString::from("pipeline");
+    let invalid = |reason| CommandError::Execution {
+        program: pipeline.clone(),
+        error: io::Error::new(io::ErrorKind::InvalidData, reason),
+    };
+    if commands.is_empty() {
+        return Err(invalid("no commands supplied"));
+    }
+    let output = runner
+        .run_pipeline(commands)
+        .map_err(|error| command_io_error(pipeline.clone(), error))?;
+    if output.statuses.len() != commands.len() {
+        return Err(invalid("incomplete pipeline status"));
+    }
+    if let Some((spec, &status)) = commands
+        .iter()
+        .zip(&output.statuses)
+        .find(|(_, status)| **status != Some(0))
+    {
+        return Err(CommandError::Failed {
+            program: spec.program.clone(),
+            status,
+        });
+    }
+    Ok(output)
 }
 
 /// Capture stdout after a successful command. Stderr, stdin, environment and
@@ -273,10 +559,9 @@ fn checked_output<R: CommandRunner>(
     runner: &mut R,
     command: &CommandSpec,
 ) -> Result<CommandOutput, CommandError> {
-    let output = runner.run(command).map_err(|error| CommandError::Start {
-        program: command.program.clone(),
-        error,
-    })?;
+    let output = runner
+        .run(command)
+        .map_err(|error| command_io_error(command.program.clone(), error))?;
     if output.status == Some(0) {
         Ok(output)
     } else {
@@ -287,19 +572,31 @@ fn checked_output<R: CommandRunner>(
     }
 }
 
+fn command_io_error(program: OsString, error: io::Error) -> CommandError {
+    if error
+        .get_ref()
+        .is_some_and(|error| error.is::<ExecutionFailure>())
+    {
+        CommandError::Execution { program, error }
+    } else {
+        CommandError::Start { program, error }
+    }
+}
+
 /// Preserve the Shell retry wrapper's spawn-error statuses.
 pub(crate) fn shell_attempt<R: CommandRunner>(
     runner: &mut R,
     command: &CommandSpec,
-) -> CommandOutput {
-    runner.run(command).unwrap_or_else(|error| {
-        let status = if error.kind() == io::ErrorKind::PermissionDenied {
-            126
-        } else {
-            127
-        };
-        CommandOutput::new(Some(status), Vec::new(), Vec::new())
-    })
+) -> io::Result<CommandOutput> {
+    match runner.run(command) {
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            Ok(CommandOutput::new(Some(126), Vec::new(), Vec::new()))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Ok(CommandOutput::new(Some(127), Vec::new(), Vec::new()))
+        }
+        result => result,
+    }
 }
 
 /// Guard source/Live swap state; only the allocator's exact inactive-file
@@ -362,292 +659,443 @@ fn reject_swap_mutation(command: &CommandSpec) -> io::Result<()> {
 #[derive(Default)]
 pub struct SystemRunner;
 
-fn run_inspection(spec: &CommandSpec) -> io::Result<CommandOutput> {
-    const LIMIT: usize = 64 * 1024;
-    let mut command = Command::new(&spec.program);
-    command.args(&spec.args).envs(&spec.env);
-    if let Some(cwd) = &spec.cwd {
-        command.current_dir(cwd);
-    }
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
-    let mut child = command.spawn()?;
-    let mut pipe = child
-        .stdout
-        .take()
-        .ok_or_else(|| io::Error::other("missing inspection pipe"))?;
-    let overflow = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let reader_overflow = overflow.clone();
-    let reader = thread::spawn(move || {
-        let mut captured = Vec::new();
-        let mut buffer = [0; 4096];
-        loop {
-            let count = pipe.read(&mut buffer)?;
-            if count == 0 {
-                return Ok(captured);
-            }
-            let keep = count.min(LIMIT.saturating_sub(captured.len()));
-            captured.extend_from_slice(&buffer[..keep]);
-            if keep < count {
-                reader_overflow.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
-    });
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let result = loop {
-        if overflow.load(std::sync::atomic::Ordering::Relaxed) {
-            break Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "inspection output exceeds limit",
-            ));
-        }
-        if Instant::now() >= deadline {
-            break Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "inspection command timed out",
-            ));
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => break Ok(status.code()),
-            Ok(None) => thread::sleep(Duration::from_millis(10)),
-            Err(error) => break Err(error),
-        }
-    };
-    // A diagnostic utility may have forked. Kill its private process group so
-    // inherited output descriptors cannot keep the reader alive after timeout.
-    #[cfg(unix)]
-    unsafe {
-        unsafe extern "C" {
-            fn kill(pid: i32, signal: i32) -> i32;
-        }
-        kill(-(child.id() as i32), 9);
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-    let stdout = finish_reader(Some(reader))?;
-    let status = result?;
-    if overflow.load(std::sync::atomic::Ordering::Relaxed) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "inspection output exceeds limit",
-        ));
-    }
-    Ok(CommandOutput::new(status, stdout, Vec::new()))
-}
-
 impl CommandRunner for SystemRunner {
     fn run(&mut self, spec: &CommandSpec) -> io::Result<CommandOutput> {
-        if spec.inspection_limits {
-            return run_inspection(spec);
+        let output = run_processes(std::slice::from_ref(spec))?;
+        Ok(CommandOutput::new(
+            output.statuses[0],
+            output.stdout,
+            output.stderr,
+        ))
+    }
+
+    fn run_pipeline(&mut self, specs: &[CommandSpec]) -> io::Result<PipelineOutput> {
+        if specs
+            .iter()
+            .any(|spec| spec.inspection_limits || spec.foreground_terminal)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "inspection and foreground commands cannot run in a pipeline",
+            ));
         }
+        run_processes(specs)
+    }
+}
+
+fn run_processes(specs: &[CommandSpec]) -> io::Result<PipelineOutput> {
+    let first = specs.first().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cannot run an empty process pipeline",
+        )
+    })?;
+    let last = specs.last().expect("nonempty pipeline");
+    if specs[..specs.len() - 1]
+        .iter()
+        .any(|spec| spec.stdout_file.is_some())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "only the final pipeline stage can write to a file",
+        ));
+    }
+
+    let deadline = specs.iter().map(|spec| spec.deadline).min().unwrap();
+    let idle_timeout = specs.iter().filter_map(|spec| spec.idle_timeout).min();
+    let capture_limit = specs.iter().map(|spec| spec.capture_limit).min().unwrap();
+    let cancellation = specs
+        .iter()
+        .flat_map(|spec| &spec.cancellation)
+        .collect::<Vec<_>>();
+    check_cancellation(&cancellation)?;
+    let input = match &first.stdin {
+        CommandInput::Bytes(bytes) => bytes.as_slice(),
+        CommandInput::Inherit | CommandInput::Null => &[],
+    };
+    if idle_timeout.is_some()
+        && input.is_empty()
+        && last.stdout_mode != OutputMode::Capture
+        && specs
+            .iter()
+            .all(|spec| spec.stderr_mode != OutputMode::Capture)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "command idle timeout requires captured output or piped input",
+        ));
+    }
+
+    let started = Instant::now();
+    let mut processes = Processes::default();
+    let mut previous_stdout: Option<ChildStdout> = None;
+    let mut stdin = None;
+    let mut stdout = Capture::default();
+    let mut stderr = Vec::with_capacity(specs.len());
+    for (index, spec) in specs.iter().enumerate() {
+        let is_last = index + 1 == specs.len();
         let mut command = Command::new(&spec.program);
         command.args(&spec.args).envs(&spec.env);
         if let Some(cwd) = &spec.cwd {
             command.current_dir(cwd);
         }
-        command.stdin(match &spec.stdin {
-            CommandInput::Inherit => Stdio::inherit(),
-            CommandInput::Null => Stdio::null(),
-            CommandInput::Bytes(_) => Stdio::piped(),
+        command.stdin(if index == 0 {
+            match first.stdin {
+                CommandInput::Inherit => Stdio::inherit(),
+                CommandInput::Null => Stdio::null(),
+                CommandInput::Bytes(_) => Stdio::piped(),
+            }
+        } else {
+            Stdio::from(
+                previous_stdout
+                    .take()
+                    .ok_or_else(|| io::Error::other("pipeline stdout was not connected"))?,
+            )
         });
-        command.stdout(to_stdio(spec.stdout_mode));
+        command.stdout(if !is_last {
+            Stdio::piped()
+        } else if let Some(file) = &spec.stdout_file {
+            Stdio::from(file.0.try_clone()?)
+        } else {
+            to_stdio(spec.stdout_mode)
+        });
         command.stderr(to_stdio(spec.stderr_mode));
 
-        let mut child = command.spawn()?;
-        let stdin_writer = match &spec.stdin {
-            CommandInput::Bytes(bytes) => child.stdin.take().map(|mut stdin| {
-                let bytes = bytes.clone();
-                thread::spawn(move || stdin.write_all(&bytes))
-            }),
-            CommandInput::Inherit | CommandInput::Null => None,
-        };
-        let stdout_reader = take_reader(&mut child, spec.stdout_mode, Stream::Stdout)?;
-        let stderr_reader = take_reader(&mut child, spec.stderr_mode, Stream::Stderr)?;
-        let status = child.wait()?.code();
-
-        let stdout = finish_reader(stdout_reader)?;
-        let stderr = finish_reader(stderr_reader)?;
-        finish_writer(stdin_writer)?;
-        Ok(CommandOutput::new(status, stdout, stderr))
+        let grouped = !spec.foreground_terminal;
+        if grouped {
+            // Give each stage a private group. A fast first stage can exit
+            // before later stages spawn, so they cannot share its group.
+            command.process_group(0);
+        }
+        let child = command.spawn()?;
+        let child = processes.push(child, grouped);
+        if index == 0 {
+            stdin = child.stdin.take();
+            if let Some(pipe) = &stdin {
+                set_nonblocking(pipe)?;
+            }
+        }
+        if is_last {
+            stdout = Capture::new(child.stdout.take())?;
+        } else {
+            previous_stdout = child.stdout.take();
+        }
+        stderr.push(Capture::new(child.stderr.take())?);
     }
 
-    fn run_pipeline(&mut self, specs: &[CommandSpec]) -> io::Result<PipelineOutput> {
-        if specs.iter().any(|spec| spec.inspection_limits) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "inspection commands cannot run in a pipeline",
-            ));
+    let mut input = input;
+    let mut capture = CaptureBudget {
+        remaining: capture_limit,
+        limit: capture_limit,
+    };
+    let mut last_activity = started;
+    let mut last_cancel_check = started;
+    loop {
+        let now = Instant::now();
+        if now.duration_since(last_cancel_check) >= CANCEL_INTERVAL {
+            check_cancellation(&cancellation)?;
+            last_cancel_check = now;
         }
-        if specs.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "cannot run an empty process pipeline",
-            ));
-        }
-
-        let mut children: Vec<Child> = Vec::with_capacity(specs.len());
-        let mut previous_stdout: Option<ChildStdout> = None;
-        let mut first_stdin: Option<ChildStdin> = None;
-        let mut stderr_readers = Vec::with_capacity(specs.len());
-        let mut final_stdout_reader = None;
-
-        for (index, spec) in specs.iter().enumerate() {
-            let is_first = index == 0;
-            let is_last = index + 1 == specs.len();
-            let mut command = Command::new(&spec.program);
-            command.args(&spec.args).envs(&spec.env);
-            if let Some(cwd) = &spec.cwd {
-                command.current_dir(cwd);
-            }
-            if is_first {
-                command.stdin(match &spec.stdin {
-                    CommandInput::Inherit => Stdio::inherit(),
-                    CommandInput::Null => Stdio::null(),
-                    CommandInput::Bytes(_) => Stdio::piped(),
-                });
-            } else {
-                let input = previous_stdout
-                    .take()
-                    .ok_or_else(|| io::Error::other("pipeline stdout was not connected"))?;
-                command.stdin(Stdio::from(input));
-            }
-            command.stdout(if is_last {
-                to_stdio(spec.stdout_mode)
-            } else {
-                Stdio::piped()
-            });
-            command.stderr(to_stdio(spec.stderr_mode));
-
-            let mut child = match command.spawn() {
-                Ok(child) => child,
-                Err(error) => {
-                    for child in &mut children {
-                        let _ = child.kill();
-                    }
-                    for mut child in children {
-                        let _ = child.wait();
-                    }
-                    return Err(error);
-                }
-            };
-
-            if is_first && matches!(&spec.stdin, CommandInput::Bytes(_)) {
-                first_stdin = child.stdin.take();
-            }
-            if is_last {
-                final_stdout_reader = take_reader(&mut child, spec.stdout_mode, Stream::Stdout)?;
-            } else {
-                previous_stdout = child.stdout.take();
-            }
-            stderr_readers.push(take_reader(&mut child, spec.stderr_mode, Stream::Stderr)?);
-            children.push(child);
+        if now.duration_since(started) >= deadline {
+            return Err(ExecutionFailure::Deadline.into());
         }
 
-        let stdin_writer = match (&specs[0].stdin, first_stdin) {
-            (CommandInput::Bytes(bytes), Some(mut stdin)) => {
-                let bytes = bytes.clone();
-                Some(thread::spawn(move || stdin.write_all(&bytes)))
-            }
-            (CommandInput::Bytes(_), None) => {
-                return Err(io::Error::other("pipeline stdin pipe was not created"));
-            }
-            (CommandInput::Inherit | CommandInput::Null, _) => None,
-        };
-
-        let mut statuses = Vec::with_capacity(children.len());
-        for child in &mut children {
-            statuses.push(child.wait()?.code());
+        let mut progress = feed_stdin(&mut stdin, &mut input)?;
+        progress |= drain_captures(&mut stdout, &mut stderr, &mut capture)?;
+        if processes.all_exited()? {
+            break;
         }
-        let stdout = finish_reader(final_stdout_reader)?;
-        let mut stderr = Vec::new();
-        for reader in stderr_readers {
-            stderr.extend(finish_reader(reader)?);
+        if progress {
+            last_activity = now;
+        } else if idle_timeout.is_some_and(|limit| now.duration_since(last_activity) >= limit) {
+            return Err(ExecutionFailure::IdleTimeout.into());
+        } else {
+            thread::sleep(CHECK_INTERVAL);
         }
-        finish_writer(stdin_writer)?;
-        Ok(PipelineOutput {
-            statuses,
-            stdout,
-            stderr,
-        })
     }
-}
 
-#[derive(Clone, Copy)]
-enum Stream {
-    Stdout,
-    Stderr,
+    while drain_captures(&mut stdout, &mut stderr, &mut capture)? {}
+    let statuses = processes.reap_exited()?;
+    let mut stderr = stderr.into_iter().map(|pipe| pipe.bytes);
+    let mut errors = stderr.next().unwrap_or_default();
+    for mut output in stderr {
+        errors
+            .try_reserve(output.len())
+            .map_err(|_| ExecutionFailure::CaptureAllocation)?;
+        errors.append(&mut output);
+    }
+    Ok(PipelineOutput {
+        statuses,
+        stdout: stdout.bytes,
+        stderr: errors,
+    })
 }
 
 fn to_stdio(mode: OutputMode) -> Stdio {
     match mode {
-        // Live output needs no Rust forwarding thread or intermediate pipe.
-        // Inheriting also preserves native terminal detection and backpressure.
+        // Preserve terminal detection and native streaming backpressure.
         OutputMode::Stream => Stdio::inherit(),
         OutputMode::Capture => Stdio::piped(),
         OutputMode::Discard => Stdio::null(),
     }
 }
 
-fn take_reader(
-    child: &mut Child,
-    mode: OutputMode,
-    stream: Stream,
-) -> io::Result<Option<JoinHandle<io::Result<Vec<u8>>>>> {
-    if mode != OutputMode::Capture {
-        return Ok(None);
+fn check_cancellation(checks: &[&Cancellation]) -> io::Result<()> {
+    // A lifecycle runner attaches the same probe to each stage.
+    for (index, check) in checks.iter().enumerate() {
+        if !checks[..index].contains(check) {
+            check.check()?;
+        }
     }
-    Ok(Some(match stream {
-        Stream::Stdout => capture_reader(
-            child
-                .stdout
-                .take()
-                .ok_or_else(|| io::Error::other("child stdout pipe was not created"))?,
-        ),
-        Stream::Stderr => capture_reader(
-            child
-                .stderr
-                .take()
-                .ok_or_else(|| io::Error::other("child stderr pipe was not created"))?,
-        ),
-    }))
+    Ok(())
 }
 
-fn capture_reader(mut reader: impl Read + Send + 'static) -> JoinHandle<io::Result<Vec<u8>>> {
-    thread::spawn(move || {
-        let mut captured = Vec::new();
-        reader.read_to_end(&mut captured)?;
-        Ok(captured)
-    })
+struct OwnedChild {
+    child: Child,
+    grouped: bool,
+    exited: bool,
 }
 
-fn finish_reader(reader: Option<JoinHandle<io::Result<Vec<u8>>>>) -> io::Result<Vec<u8>> {
-    match reader {
-        Some(reader) => reader
-            .join()
-            .map_err(|_| io::Error::other("child output reader panicked"))?,
-        None => Ok(Vec::new()),
+impl OwnedChild {
+    fn signal(&mut self, signal: libc::c_int) {
+        let pid = self.child.id() as libc::pid_t;
+        let target = if self.grouped {
+            -pid
+        } else if self.exited {
+            return;
+        } else {
+            pid
+        };
+        // SAFETY: the child PID is still reserved until we reap it.
+        if unsafe { libc::kill(target, signal) } != 0 && signal == libc::SIGKILL {
+            let _ = self.child.kill();
+        }
     }
 }
 
-fn finish_writer(writer: Option<JoinHandle<io::Result<()>>>) -> io::Result<()> {
-    let Some(writer) = writer else {
-        return Ok(());
+#[derive(Default)]
+struct Processes(Vec<OwnedChild>);
+
+impl Processes {
+    fn push(&mut self, child: Child, grouped: bool) -> &mut Child {
+        self.0.push(OwnedChild {
+            child,
+            grouped,
+            exited: false,
+        });
+        &mut self.0.last_mut().expect("child was appended").child
+    }
+
+    fn all_exited(&mut self) -> io::Result<bool> {
+        for process in &mut self.0 {
+            if process.exited {
+                continue;
+            }
+            // WNOWAIT preserves the group leader's PID until its group has
+            // been signaled, preventing accidental signaling after PID reuse.
+            // SAFETY: waitid initializes a valid siginfo_t on success.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            let result = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    process.child.id(),
+                    &mut info,
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            };
+            if result != 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if error.raw_os_error() == Some(libc::ECHILD) {
+                    // A caller reaped this child independently. Its numeric
+                    // PID or process group can no longer be considered ours.
+                    process.grouped = false;
+                    process.exited = true;
+                }
+                return Err(error);
+            }
+            process.exited = unsafe { info.si_pid() } != 0;
+            if process.exited {
+                // An orphan in this group could hold a pipeline open even
+                // while its next stage is still waiting for EOF.
+                process.signal(libc::SIGKILL);
+            }
+        }
+        Ok(self.0.iter().all(|process| process.exited))
+    }
+
+    fn signal(&mut self, signal: libc::c_int) {
+        for process in &mut self.0 {
+            process.signal(signal);
+        }
+    }
+
+    fn reap_exited(&mut self) -> io::Result<Vec<Option<i32>>> {
+        let mut statuses = Vec::with_capacity(self.0.len());
+        let mut error = None;
+        for mut process in self.0.drain(..) {
+            match process.child.wait() {
+                Ok(status) => statuses.push(status.code()),
+                Err(failure) => {
+                    error.get_or_insert(failure);
+                }
+            }
+        }
+        error.map_or(Ok(statuses), Err)
+    }
+}
+
+impl Drop for Processes {
+    fn drop(&mut self) {
+        if self.0.is_empty() {
+            return;
+        }
+        self.signal(libc::SIGTERM);
+        thread::sleep(TERMINATION_GRACE);
+        self.signal(libc::SIGKILL);
+        let deadline = Instant::now() + TERMINATION_GRACE;
+        while Instant::now() < deadline {
+            if self.all_exited().unwrap_or(false) {
+                let _ = self.reap_exited();
+                return;
+            }
+            thread::sleep(CHECK_INTERVAL);
+        }
+        // A process blocked in uninterruptible kernel I/O may not respond
+        // even to SIGKILL yet. Reap it when the kernel releases it without
+        // extending the command deadline indefinitely.
+        let children = std::mem::take(&mut self.0);
+        let _ = thread::Builder::new()
+            .name("rustaller-child-reaper".into())
+            .spawn(move || {
+                for mut process in children {
+                    let _ = process.child.wait();
+                }
+            });
+    }
+}
+
+fn set_nonblocking(pipe: &impl AsFd) -> io::Result<()> {
+    let fd = pipe.as_fd().as_raw_fd();
+    // SAFETY: fd refers to the installer side of a live pipe.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn feed_stdin(pipe: &mut Option<ChildStdin>, input: &mut &[u8]) -> io::Result<bool> {
+    let Some(writer) = pipe.as_mut() else {
+        return Ok(false);
     };
-    match writer
-        .join()
-        .map_err(|_| io::Error::other("child stdin writer panicked"))?
-    {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+    if input.is_empty() {
+        *pipe = None;
+        return Ok(false);
+    }
+    match writer.write(input) {
+        Ok(count) => {
+            *input = &input[count..];
+            if input.is_empty() {
+                *pipe = None;
+            }
+            Ok(count != 0)
+        }
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
+            *pipe = None;
+            Ok(false)
+        }
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ) =>
+        {
+            Ok(false)
+        }
         Err(error) => Err(error),
     }
+}
+
+struct Capture<P> {
+    pipe: Option<P>,
+    bytes: Vec<u8>,
+}
+
+impl<P> Default for Capture<P> {
+    fn default() -> Self {
+        Self {
+            pipe: None,
+            bytes: Vec::new(),
+        }
+    }
+}
+
+struct CaptureBudget {
+    remaining: usize,
+    limit: usize,
+}
+
+impl<P: Read + AsFd> Capture<P> {
+    fn new(pipe: Option<P>) -> io::Result<Self> {
+        if let Some(pipe) = &pipe {
+            set_nonblocking(pipe)?;
+        }
+        Ok(Self {
+            pipe,
+            bytes: Vec::new(),
+        })
+    }
+
+    fn read(&mut self, budget: &mut CaptureBudget) -> io::Result<bool> {
+        let Some(reader) = self.pipe.as_mut() else {
+            return Ok(false);
+        };
+        let mut buffer = [0; 16 * 1024];
+        match reader.read(&mut buffer) {
+            Ok(0) => {
+                self.pipe = None;
+                Ok(false)
+            }
+            Ok(count) => {
+                if count > budget.remaining {
+                    return Err(ExecutionFailure::CaptureLimit {
+                        bytes: budget.limit,
+                    }
+                    .into());
+                }
+                self.bytes
+                    .try_reserve(count)
+                    .map_err(|_| ExecutionFailure::CaptureAllocation)?;
+                budget.remaining -= count;
+                self.bytes.extend_from_slice(&buffer[..count]);
+                Ok(true)
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+fn drain_captures(
+    stdout: &mut Capture<ChildStdout>,
+    stderr: &mut [Capture<ChildStderr>],
+    capture: &mut CaptureBudget,
+) -> io::Result<bool> {
+    let mut progress = stdout.read(capture)?;
+    for pipe in stderr {
+        progress |= pipe.read(capture)?;
+    }
+    Ok(progress)
 }
 
 pub struct MockRunner {
@@ -675,7 +1123,7 @@ impl MockRunner {
 impl CommandRunner for MockRunner {
     fn run(&mut self, command: &CommandSpec) -> io::Result<CommandOutput> {
         self.calls.push(command.clone());
-        self.responses.pop_front().ok_or_else(|| {
+        let mut output = self.responses.pop_front().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
                 format!(
@@ -683,7 +1131,12 @@ impl CommandRunner for MockRunner {
                     command.program.to_string_lossy()
                 ),
             )
-        })
+        })?;
+        if let Some(file) = &command.stdout_file {
+            (&*file.0).write_all(&output.stdout)?;
+            output.stdout.clear();
+        }
+        Ok(output)
     }
 
     fn run_pipeline(&mut self, commands: &[CommandSpec]) -> io::Result<PipelineOutput> {
@@ -702,8 +1155,15 @@ impl CommandRunner for MockRunner {
             outputs.push(output);
         }
         let stdout = outputs
-            .last()
-            .map_or_else(Vec::new, |output| output.stdout.clone());
+            .last_mut()
+            .map_or_else(Vec::new, |output| std::mem::take(&mut output.stdout));
+        let stdout = if let Some(file) = commands.last().and_then(|spec| spec.stdout_file.as_ref())
+        {
+            (&*file.0).write_all(&stdout)?;
+            Vec::new()
+        } else {
+            stdout
+        };
         let mut stderr = Vec::new();
         for output in &outputs {
             stderr.extend_from_slice(&output.stderr);
@@ -713,5 +1173,50 @@ impl CommandRunner for MockRunner {
             stdout,
             stderr,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_signal_interrupts_an_owned_command() {
+        const FIXTURE: &str = "RUSTALLER_COMMAND_INTERRUPT_FIXTURE";
+        if std::env::var_os(FIXTURE).is_some() {
+            let interrupts = CommandInterrupts::install().unwrap();
+            let cancellation = interrupts.cancellation();
+            let signal = thread::spawn(|| {
+                thread::sleep(Duration::from_millis(100));
+                // SAFETY: the fixture signals only its own process, after installing the handler.
+                assert_eq!(unsafe { libc::kill(libc::getpid(), libc::SIGTERM) }, 0);
+            });
+            let error = SystemRunner
+                .run(
+                    &CommandSpec::new("sleep", ["30"])
+                        .deadline(Duration::from_secs(4))
+                        .cancel_with(&cancellation),
+                )
+                .unwrap_err();
+            signal.join().unwrap();
+            assert!(interrupts.requested());
+            assert_eq!(
+                error.get_ref().unwrap().downcast_ref(),
+                Some(&ExecutionFailure::Cancelled)
+            );
+            return;
+        }
+        // The signal disposition is process-wide. Keep this fixture isolated
+        // from the rest of the test harness.
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "command::tests::worker_signal_interrupts_an_owned_command",
+            ])
+            .env(FIXTURE, "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
     }
 }

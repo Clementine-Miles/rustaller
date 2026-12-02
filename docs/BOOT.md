@@ -46,28 +46,55 @@ The default Linux command line is `root=UUID=<root-uuid> rootfstype=<type> rw co
 
 Both loaders use the same maintained TOML parser and policy code. Limits are 32 KiB for the configuration, 2047 printable ASCII bytes for the Linux command line, 240 bytes for a FAT path, three initrd files per entry and 16 entries across two generations. The timeout ranges from 0 to 60 seconds. Serial rates are 9600, 19200, 38400, 57600 and 115200. These settings control the loader's optional serial interface. Firmware console redirection and the kernel's `consoles` setting are independent. The displayed key selects an entry once. Enter or an expired timeout selects `boot.default`.
 
+The updater and both loaders check a 512 MiB limit for each kernel or initrd file and for the ordered initrd stream, including up to three padding bytes before each subsequent component. They check the kernel's declared command-line capacity, protected-mode and compressed-payload ranges, and decompression workspace. UEFI also checks the bounds of PE sections and the executable entry point, and requires the Linux LoadFile2 ABI. BIOS requires suitable nonoverlapping E820 ranges at runtime and uses a bounded FAT32 directory scan. UEFI depends on firmware `LoadImage`, protocol registration and sufficient memory for the staged initrd and the Linux stub's destination allocation.
+
 ## Kernel updates and recovery
 
-The distribution owns its normal kernel and initramfs files in `/boot`. Apk/mkinitfs, Debian kernel hooks/initramfs-tools, pacman/mkinitcpio and Gentoo installkernel/dracut invoke `/usr/local/libexec/rustaller-boot-update`. Native hooks verify the mount point, filesystem root, FAT32 boot record and recorded volume serial before writing. The helper selects the newest complete kernel from the recorded installation package family for `current`. Additional complete kernels remain available by name. A legacy installation can infer its family from the existing current entry if recognizable. Microcode precedes the initramfs. Identical payloads already in a managed generation are reused after byte comparison.
+The distribution owns its normal kernel, initramfs and module tree. Apk/mkinitfs,
+Debian kernel hooks/initramfs-tools, pacman/mkinitcpio and Gentoo
+installkernel/dracut invoke `/usr/local/libexec/rustaller-boot-update`. Native hooks
+verify the mount point, filesystem root, FAT32 boot record and recorded volume
+serial before writing. The helper selects the newest complete kernel from the
+recorded package family for `current`. Additional complete kernels remain
+available by name. A legacy installation can infer its family from the existing
+current entry if recognizable. The updater reads the actual Linux release from
+the kernel setup header and checks its installed module directory and depmod
+metadata. Microcode precedes the initramfs. Identical payloads already in a
+managed generation are reused after byte comparison.
+
+New installations record the verified storage, filesystem and network driver
+requirements in `/etc/rustaller/boot-drivers`. Later refreshes check those
+requirements against the incoming release and inspect the staged initramfs for
+early-storage modules and their dependencies before publishing. Existing
+installations without recorded requirements retain the release and module-tree
+checks.
 
 Refresh reasserts the root UUID and filesystem from install state. It preserves
 existing root flags, user arguments, comments and explicit command-line overrides.
 It validates and syncs the complete generation before publishing its entries.
+The active and recovery configurations record SHA-256 checksums of referenced
+managed payloads in TOML comments. The Linux helper checks them on refresh and
+verification. Existing firmware ignores these comments and keeps reading schema
+1. Existing configurations without checksums gain them on a successful refresh
+with the updated helper. The checksums detect payload corruption relative to the
+configuration on the same volume.
 
 Allow room for the native images, the retained generations and the incoming generation plus 1 MiB of metadata reserve. A 512 MiB boot partition can run out of space during an upgrade. The exact requirement depends on the actual kernel and initramfs sizes. Publication fails if a native pair is incomplete or there is insufficient space.
 
-Select `previous` in the loader menu to use the last independently published
-generation. Both loaders can also try it once when the selected entry cannot be
-prepared, for example when its kernel or initramfs is missing. UEFI stops at
-`StartImage` and BIOS stops at the Linux entry point. A kernel that starts and
-hangs or panics requires manual recovery.
+When offered, `previous` references a distinct kernel/initramfs set whose
+matching module tree was available at publication. Both loaders can try it once
+when preparation of the selected entry fails, for example when its kernel or
+initramfs is missing. UEFI stops at `StartImage` and BIOS stops at the Linux entry
+point. A kernel that starts and hangs or panics requires manual recovery.
 
-A validated recovery document, `/boot/rustaller/boot.toml.previous`, accompanies
-a published update. An unreadable primary configuration uses this recovery
-document. A malformed user edit stops automatic publication. From rescue,
-mount the expected boot filesystem, verify the saved configuration and its
-referenced payloads, then restore the recovery file as `boot.toml`. After
-repairing the native kernel or initramfs, run these commands.
+A validated recovery document, `/boot/rustaller/boot.toml.previous`, is published
+before the primary configuration. It keeps a usable older default when the
+native module tree survives, or points to the new complete generation if no
+older default qualifies. The firmware consults this document when it cannot
+read or parse the primary configuration. A malformed user edit stops automatic
+publication. From rescue, mount the expected boot filesystem, verify the saved
+configuration and referenced payloads, then restore the recovery file as
+`boot.toml`. After repairing the native kernel or initramfs, run these commands.
 
 ```console
 /usr/local/libexec/rustaller-boot-update check
@@ -75,7 +102,15 @@ repairing the native kernel or initramfs, run these commands.
 /usr/local/libexec/rustaller-boot-update verify
 ```
 
-FAT power loss can damage multiple files. Keep an independent recovery console and backup. A previous kernel can require its matching module tree for drivers loaded after the initramfs. On existing deployments with root snapshots, restore a matching kernel, modules and initramfs when rolling back the root, since snapshots exclude the separate boot partition.
+Native package retention determines whether a previous kernel can keep its
+module tree. Debian can retain separately versioned kernel packages, and Gentoo
+can retain multiple installed versions until cleanup. Alpine and Arch normally
+replace the prior release's modules during a package upgrade. Rustaller can
+retain a same-release initramfs rebuild or another installed release. A later
+package removal can invalidate a published entry until the next refresh. FAT
+power loss can damage multiple files. Keep an independent recovery console and
+backup. Root snapshots exclude the separate boot partition, so restore matching
+kernel, modules and initramfs when rolling back the root.
 
 ## Build
 

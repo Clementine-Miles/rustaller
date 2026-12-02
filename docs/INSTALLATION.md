@@ -7,8 +7,12 @@ binary do not establish that a VPS can reinstall successfully.
 
 ## Requirements
 
-- Linux x86_64, root, a writable whole disk and sufficient free RAM: Alpine and
-  Debian 512 MiB, Arch 1024 MiB, Gentoo 2048 MiB. Swap does not lower these floors.
+- Linux x86_64, root, and a writable whole disk. The nominal RAM floors are
+  512 MiB for Alpine and Debian, 1024 MiB for Arch, and 2048 MiB for Gentoo.
+  The source must also have enough available memory for the staged kexec
+  kernel and initrd. Live measures kernel-visible and available RAM again
+  before preparation and before disk erasure. Target swap contributes only
+  after the installed system boots.
 - Source PID 1 is systemd or openrc-init; kexec tools/kernel support must pass
   preflight. Containers, memory-backed source roots, Xen PV/PVH/control domains,
   detected restricted confidential guests and enabled Secure Boot are rejected.
@@ -32,6 +36,23 @@ selected independently of the installed target. The installer checks kernel
 availability, root filesystem and driver requirements, and the complete
 kernel/initramfs pair. An unavailable required kernel stops installation.
 
+Before erasure, Alpine solves the planned transaction in an empty APK database.
+Debian verifies the selected base archive and package indices with its archive
+keyring, checks that all planned package names exist, and runs debootstrap's
+dependency resolver. The installed APT resolver evaluates the full transaction
+against the base, updates, and security repositories. Arch resolves the
+official bootstrap and CachyOS server transactions using their native pacman
+policies. Gentoo verifies the stage3 before erasure and resolves Portage
+dependencies from the extracted target. These checks use metadata and limited
+boot resources. Native package verification continues during installation, and
+repository changes or interrupted downloads can still cause a transaction to
+fail.
+
+After handoff, Linux device names may change. Rustaller resolves the authorized
+disk and MAC-bound network interfaces again in Live. It derives driver needs
+from those kernel devices and checks loadable boot-critical drivers and their
+dependencies in the matching target initramfs.
+
 ## Arch repositories
 
 CachyOS repository availability, signed databases and packages, and the
@@ -40,6 +61,16 @@ available inside the guest. The baseline repository supports guests that lack
 x86-64-v3. Verified x86-64-v3 and v4 can use their corresponding repositories.
 Zen-specific repositories are excluded. Updating Arch uses a native full package
 transaction so the server kernel, modules and initramfs stay in sync.
+The initial installation completes this transaction before reboot. The optional
+maintenance unit runs only when explicitly requested with
+`systemctl start rustaller-cachyos-update.service`. Its failure leaves SSH and
+networking running. See `journalctl -u rustaller-cachyos-update.service` before
+retrying. Each start is time-limited, and the unit limits repeated starts. The
+installed mkinitcpio configuration keeps subsequent default images portable
+across supported virtual storage controllers. On an older installation with the
+automatic service still enabled, use
+`systemctl disable rustaller-cachyos-update.service` to prevent future boot-time
+runs.
 
 ## Gentoo stage3 and init
 
@@ -66,6 +97,26 @@ dependencies. Gentoo retains the stage3's Portage, Python and toolchain.
 Use `--profile standard`, `--with-tools`, `--keep-docs` or
 `--keep-package-cache` to select a different footprint.
 
+Source preflight checks an estimated installation budget against the actual
+planned partition capacity. For default XFS with a minimal profile, the
+root targets are approximately 512 MiB for Alpine (the formatting floor),
+790 MiB for Debian, 1318 MiB for Arch, and 3628 MiB for Gentoo. These
+estimates include kernel modules, temporary package files and caches,
+filesystem overhead and free space for the installed system. Enabled tools,
+documentation, FRP and target swap can raise the budget. Swap adds its own
+size and leaves at least 512 MiB free. Live repeats the check before erasure.
+For Gentoo, the authenticated stage3's measured unpacked size replaces the
+preview stage3 estimate. Package sizes and transaction peaks vary with
+repository contents.
+
+Live uses `MemAvailable` to budget for work remaining after the resident
+kernel, installed Live tools, modloop and RAM-backed files have consumed
+memory. The estimate includes 64 MiB of headroom for recovery. Gentoo checks
+the signed compressed stage3 size against both available RAM and workspace
+capacity before downloading it. Decompression has an explicit memory limit,
+and successful extraction releases the staged archive. Debian checks memory
+and workspace capacity again before its repository metadata probe.
+
 ## Disk layout and boot
 
 | Running firmware/disk | Table | Partitions |
@@ -75,20 +126,22 @@ Use `--profile standard`, `--with-tools`, `--keep-docs` or
 | BIOS, at least 2 TiB, 512-byte sectors | GPT | 1: 1 MiB BIOS stage2; 2: FAT32; 3: root |
 
 The FAT32 partition is 512 MiB by default and mounted at `/boot` in every target.
-Consider `--boot-size-mib 1024` or `2048` (512–4096) for large initramfs,
-multiple kernels and retained boot generations. Actual artifact size and recovery
-reserve must fit; the refresh fails safely if the selected capacity is insufficient.
+Preflight estimates capacity for native kernel, initramfs and microcode
+files, the active and previous managed generations, an incoming generation
+and FAT32 overhead. Consider `--boot-size-mib 1024` or `2048` (512–4096) for
+large initramfs or additional native kernels. Publication checks measured
+artifact sizes and actual free space.
 The first MiB is reserved for alignment/BIOS embedding; GPT BIOS stage2 uses its
 own partition. Root uses the remaining space. Distribution kernel/initramfs files
 and Rustaller's generation directories reside on the FAT32 filesystem.
-The geometry check rejects read-only/unknown sectors, BIOS/4Kn and insufficient
-space before erasure. The 512 MiB root formatting floor is not a distribution
-size recommendation; leave ample disk space for packages and updates.
+Before erasure the installer checks write access, supported sector geometry,
+the partition layout, and the distribution-specific installation budget.
 
 UEFI installs `/boot/EFI/BOOT/BOOTX64.EFI` without NVRAM entries. BIOS runs the
 release-built secondary loader on the validated whole disk. It uses the reserved
 MBR gap or the dedicated GPT BIOS Boot partition. Both firmware paths use
-`/boot/rustaller/boot.toml`. Kernel updates preserve the previous generation.
+`/boot/rustaller/boot.toml`. Kernel updates preserve a distinct previous
+generation when its matching native module tree remains available.
 The TUI boot page offers detected partition sizes where both current mount
 sources resolve to partitions on the selected disk. Reuse copies their sizes
 in whole MiB into the new plan. Manual FAT32 and root sizes are also available.
@@ -180,9 +233,9 @@ failure retains Alpine Live rescue. Runtime acceptance remains listed in
 success with no pending operation. Preparation writes only to a private
 `/var/tmp/rustaller-handoff` directory. Reset removes the verified workspace
 and leaves the running system available. If a staging command is active,
-reset records a cancellation request and cleanup follows when the command
-returns. The source partition table, bootloader, network and SSH settings
-are untouched.
+reset records a cancellation request. Rustaller terminates the command's
+process group and then cleans up the staged files. The source partition
+table, bootloader, network and SSH settings are untouched.
 
 After handoff is initiated, reset refuses cancellation from that source
 boot because Linux does not expose the loaded image's identity. Review
@@ -195,3 +248,12 @@ recorded disk identity, partition table ID and firmware mode. Confirm the
 original firmware boot path at the console and reboot manually to return.
 If disk erasure has started, Live reset refuses and keeps the rescue
 environment available.
+
+SIGTERM or SIGINT to the Live installer requests an orderly stop. Before
+erasure, the worker records cancellation. After erasure, it stops its
+active command group, attempts to unmount the target and leaves recovery
+SSH running in Alpine Live for manual inspection.
+
+Native package and filesystem tools stream progress as they run. Rustaller
+bounds captured diagnostics and applies execution deadlines, with longer
+limits for package transactions and Portage builds.

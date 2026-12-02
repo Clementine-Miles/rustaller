@@ -3,16 +3,11 @@ use crate::command::{
     CommandInput, CommandRunner, CommandSpec, OutputMode, capture_checked, run_checked,
 };
 use crate::host::inspect::cpu::{self, IsaLevel};
-use crate::model::Target;
+use crate::model::{InstallPlan, Target};
 use crate::postinstall::required_kernel;
 use crate::shared::configure::write_config;
 use crate::shared::configure::{read_config, validate_root};
-use std::{
-    ffi::OsStr,
-    fs, io,
-    os::unix::fs::{PermissionsExt, symlink},
-    path::Path,
-};
+use std::{ffi::OsStr, fs, io, os::unix::fs::PermissionsExt, path::Path};
 
 // The upstream mirror's rolling archive can change independently of this installer.
 pub const ARCHIVE_URL: &str = "https://codeload.github.com/CachyOS/cachyos-repo-add-script/tar.gz/5b27dc1eff276e104077cfaf75798b4c290eaef4";
@@ -28,7 +23,10 @@ pub const RELEASE_FINGERPRINT: &str = "882DCFE48E2051D48E2562ABF3B607488DB35A47"
 const KEY_URL: &str = "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x882DCFE48E2051D48E2562ABF3B607488DB35A47";
 const WORKER: &str = "usr/local/libexec/rustaller-cachyos-worker";
 const PENDING: &str = "var/lib/rustaller/cachyos-firstboot.pending";
-const UNIT: &str = "[Unit]\nDescription=Complete CachyOS package upgrade after installation\nWants=network-online.target systemd-networkd-wait-online.service\nAfter=network-online.target systemd-networkd-wait-online.service\nConditionPathExists=/var/lib/rustaller/cachyos-firstboot.pending\nStartLimitIntervalSec=0\n[Service]\nType=oneshot\nExecStart=/usr/local/libexec/rustaller-cachyos-worker cachyos-firstboot\nRestart=on-failure\nRestartSec=60\nTimeoutStartSec=0\n[Install]\nWantedBy=multi-user.target\n";
+const UNIT_PATH: &str = "etc/systemd/system/rustaller-cachyos-update.service";
+const UNIT_LINK: &str =
+    "etc/systemd/system/multi-user.target.wants/rustaller-cachyos-update.service";
+const UNIT: &str = "[Unit]\nDescription=Run optional CachyOS package maintenance\nWants=network-online.target\nAfter=network-online.target\nConditionPathExists=/var/lib/rustaller/cachyos-firstboot.pending\nStartLimitIntervalSec=10min\nStartLimitBurst=2\n[Service]\nType=oneshot\nExecStart=/usr/local/libexec/rustaller-cachyos-worker cachyos-firstboot\nTimeoutStartSec=45min\nTimeoutStopSec=90s\n";
 
 #[derive(Debug)]
 pub struct CachyosError(String);
@@ -134,8 +132,15 @@ fn verify_archive<R: CommandRunner>(r: &mut R, path: &Path) -> Result<(), Cachyo
 }
 /// Authenticate the upstream setup revision, trust root, keyring package and
 /// repository metadata, then resolve the required package and dependencies.
-pub fn prepare_assets<R: CommandRunner>(r: &mut R, work: &Path) -> Result<(), CachyosError> {
+pub fn prepare_assets<R: CommandRunner>(
+    r: &mut R,
+    work: &Path,
+    plan: &InstallPlan,
+    firmware: &[String],
+) -> Result<(), CachyosError> {
     validate_root(work).map_err(error)?;
+    let configuration =
+        super::packages::configuration_for_plan(plan, Target::Arch).map_err(error)?;
     let archive = work.join("cachyos-repo.tar.gz");
     download(r, ARCHIVE_URL, &archive, 1024 * 1024)?;
     verify_archive(r, &archive)?;
@@ -272,36 +277,52 @@ pub fn prepare_assets<R: CommandRunner>(r: &mut R, work: &Path) -> Result<(), Ca
 
     let isa = guest_isa();
     let config = work.join("cachyos-pacman.conf");
-    let text = repository_config(&super::rolling::arch_configuration(false)?, isa)?;
-    let text = if Path::new(super::install::LIVE_TRANSPORT_CA).is_file() {
-        super::rolling::arch_transport_config(&text, super::install::LIVE_TRANSPORT_CA)?
-    } else {
-        text
+    let official = super::rolling::arch_configuration(plan.system.strip_docs())?;
+    let optimized = repository_config(&official, isa)?;
+    let mut packages = super::packages::pacstrap_packages(
+        plan.system.root_filesystem,
+        plan.account_name(),
+        firmware,
+    );
+    let mut solve = |text: String, packages: &[String], phase: &str| {
+        let text = if Path::new(super::install::LIVE_TRANSPORT_CA).is_file() {
+            super::rolling::arch_transport_config(&text, super::install::LIVE_TRANSPORT_CA)?
+        } else {
+            text
+        };
+        write_config::<CachyosError>(&config, text.as_bytes(), 0o600)?;
+        checked(
+            r,
+            &command(
+                "pacman",
+                [
+                    OsStr::new("--config"),
+                    config.as_os_str(),
+                    "--gpgdir".as_ref(),
+                    home.as_os_str(),
+                    "--dbpath".as_ref(),
+                    db.as_os_str(),
+                    "-Syup".as_ref(),
+                    "--noconfirm".as_ref(),
+                    "--print-format".as_ref(),
+                    "%n".as_ref(),
+                ]
+                .into_iter()
+                .chain(packages.iter().map(OsStr::new)),
+                phase,
+            ),
+        )
     };
-    write_config::<CachyosError>(&config, text.as_bytes(), 0o600)?;
-    checked(
-        r,
-        &command(
-            "pacman",
-            [
-                OsStr::new("--config"),
-                config.as_os_str(),
-                "--gpgdir".as_ref(),
-                home.as_os_str(),
-                "--dbpath".as_ref(),
-                db.as_os_str(),
-                "-Syup".as_ref(),
-                "--noconfirm".as_ref(),
-                "--print-format".as_ref(),
-                "%n".as_ref(),
-                server_target(isa).as_ref(),
-                "base".as_ref(),
-                "mkinitcpio".as_ref(),
-            ],
+    let result = solve(official, &packages, "arch-resolve-official-bootstrap").and_then(|()| {
+        packages.extend([server_target(isa), "mkinitcpio".into()]);
+        packages.extend(configuration.extra_packages.into_iter().map(str::to_owned));
+        solve(
+            optimized,
+            &packages,
             "cachyos-resolve-authenticated-server-kernel",
-        ),
-    )?;
-    checked(
+        )
+    });
+    let cleanup = checked(
         r,
         &command(
             "gpgconf",
@@ -313,8 +334,8 @@ pub fn prepare_assets<R: CommandRunner>(r: &mut R, work: &Path) -> Result<(), Ca
             ],
             "cachyos-stop-preflight-key-agent",
         ),
-    )?;
-    Ok(())
+    );
+    result.and(cleanup)
 }
 pub fn valid_primary_key(listing: &str) -> bool {
     let mut primary = false;
@@ -608,7 +629,7 @@ pub(super) fn verify_server_kernel<R: CommandRunner>(
     }
     Ok(())
 }
-/// The dedicated worker remains until the first-boot upgrade succeeds.
+/// Stage a disabled unit for an administrator to start explicitly.
 pub fn install_firstboot_update(root: &Path) -> Result<(), CachyosError> {
     validate_root(root).map_err(error)?;
     let bytes = fs::read("/rustaller-worker")?;
@@ -625,19 +646,17 @@ pub fn install_firstboot_update_with_worker(root: &Path, bytes: &[u8]) -> Result
     }
     write(root, WORKER, bytes, 0o755)?;
     write(root, PENDING, b"CachyOS package upgrade pending\n", 0o600)?;
-    write(
-        root,
-        "etc/systemd/system/rustaller-cachyos-update.service",
-        UNIT.as_bytes(),
-        0o644,
-    )?;
-    let link =
-        root.join("etc/systemd/system/multi-user.target.wants/rustaller-cachyos-update.service");
-    crate::shared::configure::ensure_parent(&link).map_err(error)?;
-    symlink("../rustaller-cachyos-update.service", link)?;
-    Ok(())
+    write(root, UNIT_PATH, UNIT.as_bytes(), 0o644)
 }
 pub fn run_firstboot_update<R: CommandRunner>(r: &mut R, root: &Path) -> Result<(), CachyosError> {
+    if root != Path::new("/") {
+        validate_root(root).map_err(error)?;
+    }
+    match fs::symlink_metadata(root.join(PENDING)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+        Ok(_) => {}
+    }
     regular(&root.join(PENDING), 1024)?;
     if !root.join("etc/arch-release").is_file() {
         return Err(error("firstboot update requires Arch"));
@@ -659,9 +678,17 @@ pub fn run_firstboot_update<R: CommandRunner>(r: &mut R, root: &Path) -> Result<
             vec!["pacman", "-Syu", "--noconfirm", "--needed", &server],
             "cachyos-firstboot-full-upgrade",
         ),
-        (vec!["mkinitcpio", "-P"], "cachyos-firstboot-initramfs"),
+        (
+            vec!["mkinitcpio", "-P", "-S", "autodetect"],
+            "cachyos-firstboot-initramfs",
+        ),
     ] {
-        checked(r, &native(&args, phase))?;
+        let duration = if phase == "cachyos-firstboot-full-upgrade" {
+            std::time::Duration::from_secs(40 * 60)
+        } else {
+            std::time::Duration::from_secs(5 * 60)
+        };
+        checked(r, &native(&args, phase).deadline(duration))?;
     }
     verify_server_kernel(r, root)?;
     checked(
@@ -672,14 +699,14 @@ pub fn run_firstboot_update<R: CommandRunner>(r: &mut R, root: &Path) -> Result<
         ),
     )?;
     // Only successful package hooks and explicit boot-artifact rebuilds complete
-    // the job. A failed command leaves the pending marker and service for retry.
+    // the job. A failed command leaves the pending marker for an explicit retry.
     fs::remove_file(root.join(PENDING))?;
-    for path in [
-        "etc/systemd/system/multi-user.target.wants/rustaller-cachyos-update.service",
-        "etc/systemd/system/rustaller-cachyos-update.service",
-        WORKER,
-    ] {
-        fs::remove_file(root.join(path))?;
+    for path in [UNIT_LINK, UNIT_PATH, WORKER] {
+        match fs::remove_file(root.join(path)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
     }
     Ok(())
 }

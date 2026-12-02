@@ -8,7 +8,11 @@ use serde::Deserialize;
 
 pub const MAX_CONFIG_BYTES: usize = 32 * 1024;
 pub const MAX_CMDLINE_BYTES: usize = 2047;
+pub const MAX_BOOT_PAYLOAD_BYTES: u32 = 512 * 1024 * 1024;
+pub const MAX_INITRD_PAYLOADS: usize = 3;
+pub const BOOT_MENU_KEYS: &[u8] = b"123456789abcdefg";
 pub const CONFIG_PATH: &str = "/rustaller/boot.toml";
+pub const RECOVERY_CONFIG_PATH: &str = "/rustaller/boot.toml.previous";
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Error(&'static str);
@@ -18,6 +22,47 @@ impl fmt::Display for Error {
     }
 }
 impl core::error::Error for Error {}
+impl Error {
+    pub const fn message(&self) -> &'static str {
+        self.0
+    }
+}
+
+pub fn boot_payload_size(size: u64) -> Result<u32, Error> {
+    if !(1..=u64::from(MAX_BOOT_PAYLOAD_BYTES)).contains(&size) {
+        return Err(Error("boot payload must be between 1 byte and 512 MiB"));
+    }
+    Ok(size as u32)
+}
+
+/// Linux consumes the ordered initrd components as one byte stream. Align
+/// each new component to a four-byte CPIO boundary and leave the end unpadded.
+#[derive(Default)]
+pub struct InitrdLayout {
+    size: u32,
+}
+
+impl InitrdLayout {
+    pub fn append(&mut self, size: u64) -> Result<core::ops::Range<u32>, Error> {
+        let size = boot_payload_size(size)?;
+        let start = self
+            .size
+            .checked_next_multiple_of(4)
+            .ok_or(Error("initrd alignment overflow"))?;
+        let end = start
+            .checked_add(size)
+            .filter(|end| *end <= MAX_BOOT_PAYLOAD_BYTES)
+            .ok_or(Error(
+                "aggregate initrd including alignment exceeds 512 MiB",
+            ))?;
+        self.size = end;
+        Ok(start..end)
+    }
+
+    pub fn size(&self) -> u32 {
+        self.size
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Entry {
@@ -259,7 +304,10 @@ pub fn valid_boot_path(path: &str) -> bool {
 }
 
 fn validate_entries(entries: &[Entry]) -> Result<(), Error> {
-    if entries.is_empty() || entries.len() > 16 || !entries.iter().any(|e| e.name == "current") {
+    if entries.is_empty()
+        || entries.len() > BOOT_MENU_KEYS.len()
+        || !entries.iter().any(|e| e.name == "current")
+    {
         return Err(Error(
             "require a current generation and at most 16 kernel entries",
         ));
@@ -280,7 +328,7 @@ fn validate_entries(entries: &[Entry]) -> Result<(), Error> {
                         .all(|c| c.is_ascii_alphanumeric() || b"_.+-".contains(&c))
             })
             || !valid_boot_path(&entry.kernel)
-            || !(1..=3).contains(&entry.initrds.len())
+            || !(1..=MAX_INITRD_PAYLOADS).contains(&entry.initrds.len())
         {
             return Err(Error(
                 "invalid boot entry name, kernel path or initrd count",
@@ -303,14 +351,38 @@ fn validate_entries(entries: &[Entry]) -> Result<(), Error> {
 #[cfg(feature = "edit")]
 mod edit;
 #[cfg(feature = "edit")]
-pub use edit::{create, replace_entries, replace_entries_for_root};
+pub use edit::{
+    create, replace_entries, replace_entries_for_root, replace_entries_for_root_and_default,
+};
 
 mod efi;
-pub use efi::{valid_bzimage, valid_efi_stub};
+pub use efi::{
+    BIOS_LOAD_LIMIT, BIOS_PROTECTED_BASE, KERNEL_HEADER_BYTES, KernelMode, LinuxKernel,
+    verify_efi_application, verify_linux_kernel,
+};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn initrd_layout_checks_padding_and_aggregate_limit() {
+        let mut stream = InitrdLayout::default();
+        assert_eq!(stream.append(3).unwrap(), 0..3);
+        assert!(stream.append(0).is_err());
+        assert!(
+            stream
+                .append(u64::from(MAX_BOOT_PAYLOAD_BYTES - 3))
+                .is_err()
+        );
+        assert_eq!(
+            stream
+                .append(u64::from(MAX_BOOT_PAYLOAD_BYTES - 4))
+                .unwrap(),
+            4..MAX_BOOT_PAYLOAD_BYTES
+        );
+        assert!(stream.append(1).is_err());
+        assert!(InitrdLayout::default().append(u64::MAX).is_err());
+    }
     const POLICY: &str = r#"schema_version = 1
 [linux]
 root = "UUID=1234-abcd"

@@ -8,6 +8,8 @@ pub enum WorkerAction {
     CachyosFirstboot,
     CleanupOpenRc,
     InitrdNetwork,
+    LiveDhcpClient { family: String, mac: String },
+    LiveDhcpEvent { family: String, event: String },
     LiveInstall { plan: String, manifest: String },
 }
 
@@ -51,6 +53,29 @@ where
             }))
         }
         [command] if command == "initrd-network" => Ok(Some(WorkerAction::InitrdNetwork)),
+        [command, family, mac]
+            if command == "live-dhcp-client"
+                && matches!(family.as_str(), "4" | "6")
+                && super::initrd_network::valid_mac(mac) =>
+        {
+            Ok(Some(WorkerAction::LiveDhcpClient {
+                family: family.clone(),
+                mac: mac.clone(),
+            }))
+        }
+        [command, family, event]
+            if command == "live-dhcp-event"
+                && matches!(family.as_str(), "4" | "6")
+                && matches!(
+                    event.as_str(),
+                    "bound" | "renew" | "deconfig" | "nak" | "leasefail"
+                ) =>
+        {
+            Ok(Some(WorkerAction::LiveDhcpEvent {
+                family: family.clone(),
+                event: event.clone(),
+            }))
+        }
         _ => Err(WorkerArgsError(args)),
     }
 }

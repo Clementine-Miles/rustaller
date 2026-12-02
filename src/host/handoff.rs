@@ -2,12 +2,12 @@
 //! All mutations require a disk-identity-bound confirmation. Tests use only mocks.
 use super::{disk, initrd, lifecycle, preflight, sources};
 use crate::command::{
-    CommandError, CommandInput, CommandOutput, CommandRunner, CommandSpec, OutputMode,
-    PipelineOutput, run_checked,
+    CommandError, CommandInput, CommandRunner, CommandSpec, OutputMode, run_checked,
 };
 use crate::deployment::{DeploymentManifest, DiskIdentity, write_manifest};
 use crate::model::{BootMode, InstallPlan, PlanError, Target};
 use crate::shared::configure::{public_key_check, valid_public_key};
+use crate::shared::resources::{self, MemorySnapshot, ResourceError};
 use crate::worker::initrd_network::{ProxyEndpoint, stage_dns_seed};
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
@@ -16,6 +16,7 @@ use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// Published by https://alpinelinux.org/downloads/ and its /keys/ncopa.asc link.
 pub const ALPINE_RELEASE_FINGERPRINT: &str = "0482D84022F52DF1C4E7CD43293ACD0907D9495A";
@@ -65,8 +66,10 @@ pub enum HandoffError {
     Plan(PlanError),
     Filesystem(io::Error),
     Command(CommandError),
+    Initrd(initrd::InitrdError),
     MissingTool(&'static str),
     Preflight(preflight::PreflightError),
+    Resources(ResourceError),
     Kexec(preflight::KexecError),
     ArmedImage(Box<HandoffError>),
     Lifecycle(lifecycle::LifecycleError),
@@ -78,8 +81,10 @@ impl fmt::Display for HandoffError {
             Self::Plan(error) => error.fmt(f),
             Self::Filesystem(error) => write!(f, "Installer staging failed: {error}"),
             Self::Command(error) => error.fmt(f),
+            Self::Initrd(error) => error.fmt(f),
             Self::Lifecycle(error) => error.fmt(f),
             Self::Preflight(error) => error.fmt(f),
+            Self::Resources(error) => error.fmt(f),
             Self::Kexec(error) => error.fmt(f),
             Self::ArmedImage(error) => write!(
                 f,
@@ -98,6 +103,11 @@ impl From<io::Error> for HandoffError {
 impl From<CommandError> for HandoffError {
     fn from(error: CommandError) -> Self {
         Self::Command(error)
+    }
+}
+impl From<ResourceError> for HandoffError {
+    fn from(error: ResourceError) -> Self {
+        Self::Resources(error)
     }
 }
 impl From<lifecycle::LifecycleError> for HandoffError {
@@ -146,13 +156,7 @@ pub fn inspect_inventory<R: CommandRunner>(
     if plan.hold != Some(1) {
         crate::shared::storage::validate_disk_geometry(runner, &manifest.disk.device, boot_mode)
             .map_err(|_| HandoffError::Invalid("unsupported disk geometry"))?;
-        crate::shared::storage::planned_partition_sizes(
-            boot_mode,
-            manifest.disk.size_bytes,
-            plan.system.boot_size_mib.unwrap_or(512),
-            plan.system.root_size_mib,
-        )
-        .map_err(|_| HandoffError::Invalid("disk too small for planned partitions"))?;
+        resources::validate_storage(plan, boot_mode, manifest.disk.size_bytes, None)?;
         crate::shared::network::validate_inventory_network_policy(plan, &manifest).map_err(
             |_| HandoffError::Invalid("incompatible inherited network and target policy"),
         )?;
@@ -235,17 +239,7 @@ pub fn discover<R: CommandRunner>(
             "disk is read-only or its logical sector size is unsupported for this firmware",
         )
     })?;
-    if plan.hold != Some(1) {
-        crate::shared::storage::planned_partition_sizes(
-            boot_mode,
-            identity.size_bytes,
-            plan.system.boot_size_mib.unwrap_or(512),
-            plan.system.root_size_mib,
-        )
-        .map_err(|_| {
-            HandoffError::Invalid("disk is too small for the planned FAT32 and root partitions")
-        })?;
-    }
+    resources::validate_storage(plan, boot_mode, identity.size_bytes, None)?;
     let network = network_for_plan(runner, plan)?;
     let alpine =
         sources::parse_alpine_netboot(&fetch_text(runner, sources::ALPINE_RELEASES_URL)?, "x86_64")
@@ -405,7 +399,10 @@ pub(crate) fn observe_disk<R: CommandRunner>(
     )?;
     let [size, mut serial, wwn] = parse_disk_properties(&properties)?;
     let partition_table_id = probe_partition_table_id(runner, device)?;
-    let wwid = disk::read_sysfs_identifier(&sysfs.join("wwid"))?;
+    let mut wwid = disk::read_sysfs_identifier(&sysfs.join("wwid"))?;
+    if wwid.is_empty() {
+        wwid = disk::read_sysfs_identifier(&sysfs.join("device/wwid"))?;
+    }
     let nsid = disk::read_sysfs_identifier(&sysfs.join("nsid"))?;
     let namespace_id = if !nsid.is_empty()
         && ["eui.", "uuid.", "nguid.", "naa."]
@@ -595,6 +592,12 @@ pub fn prepare<R: CommandRunner>(
         .validate()
         .map_err(|_| HandoffError::Invalid("invalid deployment inventory"))?;
     validate_boot_mode(plan, deployment.manifest.boot_mode)?;
+    resources::validate_storage(
+        plan,
+        deployment.manifest.boot_mode,
+        deployment.manifest.disk.size_bytes,
+        None,
+    )?;
     validate_selected_source(deployment)?;
     if !plan.target.is_automatic() {
         return Err(HandoffError::Invalid(
@@ -623,7 +626,7 @@ pub fn prepare<R: CommandRunner>(
     }
     let operation = lifecycle::Preparation::begin()?;
     let outcome = (|| {
-        let mut runner = lifecycle::CancelAware(&operation, runner);
+        let mut runner = operation.runner(runner);
         let prepared = prepare_owned(
             &mut runner,
             plan,
@@ -704,6 +707,7 @@ fn prepare_with_transport<R: CommandRunner>(
     for path in [&kernel, &original_initrd, &modloop] {
         validate_payload(path)?;
     }
+    fs::remove_file(&archive)?;
     let mut resolved = plan.clone();
     resolved.target_disk = Some(deployment.manifest.disk.device.clone());
     let overlay = workspace.join("overlay");
@@ -737,7 +741,12 @@ fn prepare_with_transport<R: CommandRunner>(
         .clone_from(&deployment.confirmation);
     write_manifest(&overlay.join("configs/deployment.manifest"), &authorized)
         .map_err(|_| HandoffError::Invalid("cannot stage deployment manifest"))?;
-    fs::copy(&modloop, overlay.join("modloop-virt"))?;
+    let dhcp_services =
+        crate::worker::initrd_network::stage_live_dhcp(&overlay, &resolved, &authorized)?;
+    if resolved.system.dns.mode == crate::config::DnsMode::Auto {
+        stage_dns_seed(&overlay, &resolved.system.network)?;
+    }
+    fs::rename(&modloop, overlay.join("modloop-virt"))?;
     private_file(&overlay.join("etc/.default_boot_services"), b"", 0o600)?;
     // A provider's attached cidata disk must not inject tiny-cloud services or
     // configuration into the private installer environment.
@@ -759,9 +768,16 @@ fn prepare_with_transport<R: CommandRunner>(
         repos.as_bytes(),
         0o644,
     )?;
+    let mut installer_service = LIVE_SERVICE.to_owned();
+    if !dhcp_services.is_empty() {
+        installer_service = installer_service.replace(
+            "    need modloop\n",
+            &format!("    need modloop\n    use {}\n", dhcp_services.join(" ")),
+        );
+    }
     private_file(
         &overlay.join("etc/init.d/rustaller"),
-        LIVE_SERVICE.as_bytes(),
+        installer_service.as_bytes(),
         0o755,
     )?;
     private_file(
@@ -792,12 +808,17 @@ fn prepare_with_transport<R: CommandRunner>(
         ),
     )?;
     fs::set_permissions(&overlay_archive, fs::Permissions::from_mode(0o600))?;
+    fs::remove_dir_all(&overlay)?;
     let initrd_root = workspace.join("initrd-root");
-    let mut checked = CheckedPipelines(runner);
-    initrd::unpack_initrd(&mut checked, &original_initrd, &initrd_root)
-        .map_err(|_| HandoffError::Invalid("verified initrd could not be unpacked"))?;
+    initrd::unpack_initrd(runner, &original_initrd, &initrd_root).map_err(HandoffError::Initrd)?;
+    fs::remove_file(&original_initrd)?;
     initrd::stage_alpine_initrd(&initrd_root, &resolved, worker)
         .map_err(|_| HandoffError::Invalid("unsupported Alpine initrd network anchor"))?;
+    if !dhcp_services.is_empty() {
+        crate::worker::initrd_network::stage_dhcp_hooks(&initrd_root)?;
+        initrd::stage_dhcp_handoff(&initrd_root)
+            .map_err(|_| HandoffError::Invalid("unsupported Alpine initrd DHCP handoff anchor"))?;
+    }
     write_manifest(
         &initrd_root.join("configs/deployment.manifest"),
         &authorized,
@@ -823,7 +844,7 @@ fn prepare_with_transport<R: CommandRunner>(
         );
         crate::fsutil::atomic_replace(&init_path, script.as_bytes(), 0o755)?;
     }
-    fs::copy(
+    fs::rename(
         &overlay_archive,
         initrd_root.join("rustaller.apkovl.tar.gz"),
     )?;
@@ -832,9 +853,8 @@ fn prepare_with_transport<R: CommandRunner>(
         fs::Permissions::from_mode(0o600),
     )?;
     let prepared_initrd = workspace.join("initramfs-rustaller");
-    initrd::repack_initrd(&mut checked, &initrd_root, &prepared_initrd)
-        .map_err(|_| HandoffError::Invalid("prepared initrd pipeline failed"))?;
-    fs::set_permissions(&prepared_initrd, fs::Permissions::from_mode(0o600))?;
+    initrd::repack_initrd(runner, &initrd_root, &prepared_initrd).map_err(HandoffError::Initrd)?;
+    fs::remove_dir_all(&initrd_root)?;
     validate_payload(&prepared_initrd)?;
     let cmdline = format!(
         "alpine_repo={}/{}/main apkovl=/rustaller.apkovl.tar.gz modloop=/modloop-virt rustaller_live=1 console=tty0 console=ttyS0,115200n8 modules=loop,squashfs",
@@ -903,27 +923,6 @@ pub fn execute<R: CommandRunner>(
         prepared.boot_mode,
     )
     .map_err(|_| HandoffError::Invalid("disk geometry or write access changed before kexec"))?;
-    let memory = read_text(Path::new("/proc/meminfo"))?;
-    let available = memory
-        .lines()
-        .find_map(|line| {
-            line.strip_prefix("MemAvailable:")
-                .and_then(|line| line.split_whitespace().next())
-                .and_then(|number| number.parse::<u64>().ok())
-        })
-        .ok_or(HandoffError::Invalid(
-            "cannot establish kexec memory headroom",
-        ))?
-        * 1024;
-    let required = fs::metadata(&prepared.kernel)?
-        .len()
-        .saturating_add(fs::metadata(&prepared.initrd)?.len())
-        .saturating_add(64 * 1024 * 1024);
-    if available < required {
-        return Err(HandoffError::Invalid(
-            "not enough available RAM to load verified kernel/initrd safely",
-        ));
-    }
     let current_init = detect_init(&fs::read_link("/proc/1/exe")?)?;
     if current_init != prepared.init {
         return Err(HandoffError::Invalid("PID 1 changed during preparation"));
@@ -937,7 +936,10 @@ pub fn execute<R: CommandRunner>(
         ));
     }
     let operation = lifecycle::Handoff::begin(&prepared.workspace)?;
-    let result = execute_with_facts(runner, prepared, available, current_init);
+    let available = MemorySnapshot::read().map(MemorySnapshot::available_bytes);
+    let result = available
+        .map_err(HandoffError::from)
+        .and_then(|available| execute_with_facts(runner, prepared, available, current_init));
     if result.is_err() && !matches!(result, Err(HandoffError::ArmedImage(_))) {
         operation.disarmed()?;
     }
@@ -950,11 +952,12 @@ fn execute_with_facts<R: CommandRunner>(
     available: u64,
     current_init: HostInit,
 ) -> Result<(), HandoffError> {
-    let required = fs::metadata(&prepared.kernel)?
-        .len()
-        .saturating_add(fs::metadata(&prepared.initrd)?.len())
-        .saturating_add(64 * 1024 * 1024);
-    if available < required || current_init != prepared.init {
+    resources::validate_kexec_memory(
+        available,
+        fs::metadata(&prepared.kernel)?.len(),
+        fs::metadata(&prepared.initrd)?.len(),
+    )?;
+    if current_init != prepared.init {
         return Err(HandoffError::Invalid("kexec execution facts changed"));
     }
     let prior = capture(
@@ -1591,6 +1594,8 @@ fn download<R: CommandRunner>(
     run_checked(
         runner,
         &spec("curl", args, "handoff-https-download")
+            .deadline(Duration::from_secs(3 * 1800 + 10))
+            .capture_limit(64 * 1024)
             .stdin(CommandInput::Bytes(curl_url_configuration(url)))
             .stderr_mode(OutputMode::Capture),
     )?;
@@ -1689,6 +1694,7 @@ pub(super) fn capture<R: CommandRunner>(
 ) -> Result<String, HandoffError> {
     let command = command
         .clone()
+        .capture_limit(MAX_TEXT)
         .stdout_mode(OutputMode::Capture)
         .stderr_mode(OutputMode::Capture);
     let bytes = crate::command::capture_checked(runner, &command)?;
@@ -1697,26 +1703,10 @@ pub(super) fn capture<R: CommandRunner>(
     }
     String::from_utf8(bytes).map_err(|_| HandoffError::Invalid("command returned invalid UTF-8"))
 }
-struct CheckedPipelines<'a, R>(&'a mut R);
-impl<R: CommandRunner> CommandRunner for CheckedPipelines<'_, R> {
-    fn run(&mut self, spec: &CommandSpec) -> io::Result<CommandOutput> {
-        self.0.run(spec)
-    }
-    fn run_pipeline(&mut self, commands: &[CommandSpec]) -> io::Result<PipelineOutput> {
-        let output = self.0.run_pipeline(commands)?;
-        if output.statuses.len() != commands.len()
-            || output.statuses.iter().any(|status| *status != Some(0))
-        {
-            return Err(io::Error::other("installer archive pipeline failed"));
-        }
-        Ok(output)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::command::MockRunner;
+    use crate::command::{CommandOutput, MockRunner, PipelineOutput};
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -1923,18 +1913,6 @@ mod tests {
                 .is_err()
         );
         assert!(empty.calls().is_empty());
-    }
-    #[test]
-    fn archive_wrapper_rejects_failure_in_any_pipeline_stage() {
-        let mut runner =
-            MockRunner::new([out(9, ""), out(0, ""), out(0, "compressed-but-invalid")]);
-        let mut checked = CheckedPipelines(&mut runner);
-        let commands = [
-            spec("find", ["."], "test-only"),
-            spec("cpio", ["-o"], "test-only"),
-            spec("gzip", ["-c"], "test-only"),
-        ];
-        assert!(checked.run_pipeline(&commands).is_err());
     }
     #[test]
     fn private_transport_is_allowlisted_quoted_and_staged_without_changing_command_line() {
