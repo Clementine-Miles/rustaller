@@ -1,11 +1,7 @@
 //! Install the two BIOS stages only inside the extents created by DiskLayout.
 use super::boot::Result;
 use crate::shared::storage::{DiskLayout, PartitionRole};
-use std::{
-    fs,
-    os::unix::fs::{FileExt, FileTypeExt, OpenOptionsExt},
-    path::Path,
-};
+use std::{fs, os::unix::fs::FileExt, path::Path};
 
 fn u32at(b: &[u8], p: usize) -> u32 {
     u32::from_le_bytes(b[p..p + 4].try_into().unwrap())
@@ -26,33 +22,22 @@ pub(super) fn validate_stages(mbr: &[u8], stage: &[u8]) -> Result<()> {
     Ok(())
 }
 pub(super) fn install(layout: &DiskLayout, work: &Path) -> Result<()> {
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(0x20000)
-        .open(layout.device())
-        .map_err(|e| e.to_string())?; // O_NOFOLLOW
-    if !file
-        .metadata()
-        .map_err(|e| e.to_string())?
-        .file_type()
-        .is_block_device()
-    {
-        return Err("expected validated BIOS block device".into());
-    }
     let boot = layout
         .partitions()
         .iter()
         .find(|p| p.role == PartitionRole::Boot)
         .ok_or("missing boot partition")?;
     let end = boot.end_mib.ok_or("unbounded boot partition")?;
+    let mbr = fs::read(work.join("bios-mbr.bin")).map_err(|e| e.to_string())?;
+    let stage = fs::read(work.join("bios-stage2.bin")).map_err(|e| e.to_string())?;
+    let file = layout.open_bios_disk().map_err(|e| e.to_string())?;
     embed(
         &file,
         layout.table() == "gpt",
         boot.start_mib * 2048,
         (end - boot.start_mib) * 2048,
-        &fs::read(work.join("bios-mbr.bin")).map_err(|e| e.to_string())?,
-        &fs::read(work.join("bios-stage2.bin")).map_err(|e| e.to_string())?,
+        &mbr,
+        &stage,
     )
 }
 fn crc32(bytes: &[u8]) -> u32 {

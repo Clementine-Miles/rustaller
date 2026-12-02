@@ -1,11 +1,13 @@
 //! Validated disk layouts, partitioning and mount operations.
 use crate::command::{CommandOutput, CommandRunner, CommandSpec, OutputMode, shell_attempt};
 use crate::config::RootFilesystem;
+use crate::host::disk::{KernelBlock, KernelDisk, partition_geometry};
 use crate::model::{BootMode, Target};
 use crate::worker::live::ValidatedLivePlan;
 use std::{
     ffi::OsStr,
     fs, io,
+    os::unix::fs::MetadataExt,
     path::{Component, Path, PathBuf},
 };
 
@@ -228,6 +230,7 @@ pub struct DiskLayout {
     boot_mode: BootMode,
     partitions: Vec<Partition>,
     root_filesystem: RootFilesystem,
+    binding: Option<KernelDisk>,
 }
 
 impl DiskLayout {
@@ -270,11 +273,95 @@ impl DiskLayout {
             boot_mode,
             partitions,
             root_filesystem: plan.plan().system.root_filesystem,
+            binding: None,
         })
     }
 
     pub fn partitions(&self) -> &[Partition] {
         &self.partitions
+    }
+
+    pub(crate) fn bind(mut self, disk: &KernelDisk) -> Result<Self, StorageError> {
+        disk.require_live_sequence()?;
+        disk.verify()?;
+        if KernelDisk::read(Path::new(&self.device()))? != *disk {
+            return Err(StorageError::ConflictingDisk);
+        }
+        self.binding = Some(disk.clone());
+        Ok(self)
+    }
+
+    fn verify_device(&self) -> Result<(), StorageError> {
+        if let Some(disk) = &self.binding {
+            disk.verify()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn verify_partition(
+        &self,
+        role: PartitionRole,
+    ) -> Result<Option<u64>, StorageError> {
+        let Some(disk) = &self.binding else {
+            return Ok(None);
+        };
+        self.verify_device()?;
+        let planned = self
+            .partitions
+            .iter()
+            .find(|partition| partition.role == role)
+            .ok_or(StorageError::InvalidDisk)?;
+        let part = KernelBlock::read(Path::new(&self.partition(planned.number)))?;
+        let Some((number, start, size)) = partition_geometry(&part.sysfs)? else {
+            return Err(StorageError::ConflictingDisk);
+        };
+        let end = start
+            .checked_add(size)
+            .ok_or(StorageError::UnsupportedGeometry)?;
+        let sectors_per_mib = 2048;
+        let disk_sectors = disk.size_bytes / 512;
+        if part.sysfs.parent() != Some(disk.sysfs_path())
+            || number != u32::from(planned.number)
+            || start != planned.start_mib * sectors_per_mib
+            || size == 0
+            || end > disk_sectors
+            || if let Some(mib) = planned.end_mib {
+                end != mib * sectors_per_mib
+            } else {
+                // parted may leave a trailing alignment gap and GPT metadata.
+                disk_sectors - end > sectors_per_mib + 40
+            }
+            || fs::read_to_string(part.sysfs.join("ro"))?.trim() != "0"
+        {
+            return Err(StorageError::ConflictingDisk);
+        }
+        part.verify_no_holders()?;
+        self.verify_device()?;
+        Ok(Some(part.dev))
+    }
+
+    pub(crate) fn open_bios_disk(&self) -> Result<fs::File, StorageError> {
+        let disk = self.binding.as_ref().ok_or(StorageError::ConflictingDisk)?;
+        self.verify_partition(PartitionRole::Boot)?;
+        if self.role_number(PartitionRole::BiosBoot).is_some() {
+            self.verify_partition(PartitionRole::BiosBoot)?;
+        }
+        self.verify_partition(PartitionRole::Root)?;
+        Ok(disk.open_bios_disk()?)
+    }
+
+    pub(crate) fn verify_mounts(&self, root: &Path) -> Result<(), StorageError> {
+        for (role, path) in [
+            (PartitionRole::Root, root.to_owned()),
+            (PartitionRole::Boot, root.join("boot")),
+        ] {
+            if let Some(device) = self.verify_partition(role)?
+                && fs::metadata(path)?.dev() != device
+            {
+                return Err(StorageError::InvalidMountPath);
+            }
+        }
+        Ok(())
     }
     pub fn device(&self) -> String {
         format!("/dev/{}", self.disk)
@@ -366,6 +453,9 @@ pub fn create_partitions<R: CommandRunner>(
 ) -> Result<(), StorageError> {
     let filesystem = layout.root_filesystem.as_str();
     let device = layout.device();
+    if let Some(disk) = &layout.binding {
+        disk.verify_idle()?;
+    }
     checked(
         runner,
         &command("wipefs", ["-a", "-f", &device], "live-wipe-disk"),
@@ -414,11 +504,21 @@ pub fn create_partitions<R: CommandRunner>(
         "boot"
     };
     args.extend(["set".into(), "1".into(), flag.into(), "on".into()]);
+    layout.verify_device()?;
     checked(runner, &command("parted", args, "live-partition-disk"))?;
     refresh_partition_table(runner, layout, environment)?;
+    if let Some(disk) = &layout.binding {
+        if disk.partitions()?.len() != layout.partitions.len() {
+            return Err(StorageError::ConflictingDisk);
+        }
+        for partition in &layout.partitions {
+            layout.verify_partition(partition.role)?;
+        }
+    }
 
     {
         let efi = layout.boot_partition();
+        layout.verify_partition(PartitionRole::Boot)?;
         checked(
             runner,
             &command(
@@ -429,6 +529,7 @@ pub fn create_partitions<R: CommandRunner>(
         )?;
     }
     let root = layout.root_partition();
+    layout.verify_partition(PartitionRole::Root)?;
     match layout.root_filesystem {
         // Keep conservative XFS features and skip full-volume discard on thin disks.
         RootFilesystem::Xfs => checked(
@@ -477,12 +578,14 @@ pub fn refresh_partition_table<R: CommandRunner>(
     checked(runner, &command("sleep", ["1"], phase))?;
     let device = layout.device();
     if environment.has_partprobe {
+        layout.verify_device()?;
         let spec = command("partprobe", [&device], phase).stderr_mode(OutputMode::Discard);
         // Shell uses `partprobe ... || true`.
         let _ = shell_attempt(runner, &spec);
         checked(runner, &command("sleep", ["1"], phase))?;
     }
     if environment.has_partx {
+        layout.verify_device()?;
         checked(runner, &command("partx", ["-u", &device], phase))?;
         checked(runner, &command("sleep", ["1"], phase))?;
     }
@@ -610,6 +713,7 @@ pub fn mount_target<R: CommandRunner>(
 ) -> Result<(), StorageError> {
     validate_root(root)?;
     fs::create_dir_all(root)?;
+    layout.verify_partition(PartitionRole::Root)?;
     checked(
         runner,
         &command(
@@ -628,6 +732,7 @@ pub fn mount_target<R: CommandRunner>(
         let efi_root = root.join("boot");
         validate_root(&efi_root)?;
         fs::create_dir_all(&efi_root)?;
+        layout.verify_partition(PartitionRole::Boot)?;
         checked(
             runner,
             &command(
@@ -647,7 +752,7 @@ pub fn mount_target<R: CommandRunner>(
             ),
         )?;
     }
-    Ok(())
+    layout.verify_mounts(root)
 }
 
 /// Safe bounded filesystem identifier for blkid, fstab and bootloader arguments.

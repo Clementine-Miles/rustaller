@@ -73,11 +73,17 @@ fn preflight_plan(plan: &InstallPlan) -> Result<rustaller::host::inspect::Prefli
 fn inspect_plan(plan: &InstallPlan) -> (rustaller::host::inspect::PreflightReport, Option<String>) {
     let mut runner = SystemRunner;
     let root = std::path::Path::new("/");
-    let (mut report, confirmation) = match handoff::inspect_inventory(&mut runner, plan) {
-        Ok(manifest) => {
-            let confirmation = handoff::confirmation_for_plan(plan, &manifest.disk);
+    let inspected = handoff::inspect_inventory(&mut runner, plan).and_then(|manifest| {
+        let confirmation = handoff::confirmation_for_plan(&mut runner, plan, &manifest)?;
+        Ok((manifest, confirmation))
+    });
+    let (mut report, confirmation) = match inspected {
+        Ok((manifest, confirmation)) => {
             let mut report = rustaller::host::inspect::report(&mut runner, root, plan, &manifest);
             report.warning.push_str("\nOffline inventory checked. Source authentication, kexec readiness and package availability are checked during installation preparation.");
+            if !manifest.disk.has_device_identifier() && plan.hold != Some(1) {
+                report.warning.push_str("\nReduced disk identity uses the controller slot, partition-table ID and geometry. Check the volume assignment with your provider before authorizing ERASE-TOPOLOGY.");
+            }
             (report, Some(confirmation))
         }
         Err(error) => {
@@ -138,6 +144,11 @@ fn run_install(plan: &InstallPlan, provided_confirmation: Option<&str>) -> Resul
         deployment.manifest.disk.device, deployment.manifest.disk.size_bytes
     );
     println!("Firmware: {}", deployment.manifest.boot_mode.as_str());
+    if !deployment.manifest.disk.has_device_identifier() && plan.hold != Some(1) {
+        println!(
+            "Reduced disk identity uses the controller slot, partition-table ID and geometry. Check the volume assignment with your provider before authorizing ERASE-TOPOLOGY."
+        );
+    }
     println!("Confirmation token: {}", deployment.confirmation);
     let confirmation = match provided_confirmation {
         Some(value) => value.to_owned(),

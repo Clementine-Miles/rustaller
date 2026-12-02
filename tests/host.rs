@@ -281,9 +281,9 @@ mod handoff {
     use rustaller::command::{CommandOutput, MockRunner};
     use rustaller::deployment::{DeploymentManifest, DiskIdentity, NetworkInterface};
     use rustaller::host::handoff::{
-        ALPINE_RELEASE_FINGERPRINT, HostDeployment, HostInit, confirmation_for,
-        confirmation_for_plan, detect_init, parse_addresses, pinned_primary_key, prepare,
-        read_disk_identity, resolve_public_keys, valid_alpine_signature,
+        ALPINE_RELEASE_FINGERPRINT, HostDeployment, HostInit, confirmation_for_plan, detect_init,
+        parse_addresses, pinned_primary_key, prepare, read_disk_identity, resolve_public_keys,
+        valid_alpine_signature,
     };
     use rustaller::host::sources::AlpineNetboot;
     use rustaller::model::{BootMode, InstallPlan, Target};
@@ -302,6 +302,11 @@ mod handoff {
             serial: "acceptance-disk".into(),
             wwn: String::new(),
             partition_table_id: "1234abcd".into(),
+            namespace_id: String::new(),
+            topology: String::new(),
+            logical_sector_size: 512,
+            kernel_stamp: (0, 0),
+            partitions: vec![],
         }
     }
     fn plan() -> InstallPlan {
@@ -314,26 +319,30 @@ mod handoff {
     }
     fn deployment(plan: &InstallPlan) -> HostDeployment {
         let source=AlpineNetboot {version:"3.24.3".into(),branch:"v3.24".into(),filename:"alpine-netboot-3.24.3-x86_64.tar.gz".into(),url:"https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/x86_64/alpine-netboot-3.24.3-x86_64.tar.gz".into(),sha256:"a".repeat(64),checksum_url:"https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/x86_64/alpine-netboot-3.24.3-x86_64.tar.gz.sha256".into(),signature_url:"https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/x86_64/alpine-netboot-3.24.3-x86_64.tar.gz.asc".into()};
+        let manifest = DeploymentManifest {
+            disk: disk(),
+            boot_mode: BootMode::Bios,
+            authorization: String::new(),
+            alpine_branch: source.branch.clone(),
+            debian_codename: "trixie".into(),
+            gentoo_stage3: None,
+            network: vec![NetworkInterface {
+                name: "eth0".into(),
+                mac: "52:54:00:12:34:56".into(),
+                ipv4_addresses: vec!["192.0.2.4/24".into()],
+                ipv4_gateway: Some("192.0.2.1".into()),
+                ipv6_addresses: vec![],
+                ipv6_gateway: None,
+                dhcp4: true,
+                dhcp6: false,
+                accept_ra: false,
+            }],
+        };
+        let confirmation =
+            confirmation_for_plan(&mut rustaller::command::SystemRunner, plan, &manifest).unwrap();
         HostDeployment {
-            manifest: DeploymentManifest {
-                disk: disk(),
-                boot_mode: BootMode::Bios,
-                alpine_branch: source.branch.clone(),
-                debian_codename: "trixie".into(),
-                gentoo_stage3: None,
-                network: vec![NetworkInterface {
-                    name: "eth0".into(),
-                    mac: "52:54:00:12:34:56".into(),
-                    ipv4_addresses: vec!["192.0.2.4/24".into()],
-                    ipv4_gateway: Some("192.0.2.1".into()),
-                    ipv6_addresses: vec![],
-                    ipv6_gateway: None,
-                    dhcp4: true,
-                    dhcp6: false,
-                    accept_ra: false,
-                }],
-            },
-            confirmation: confirmation_for_plan(plan, &disk()),
+            manifest,
+            confirmation,
             init: HostInit::Systemd,
             alpine: source,
         }
@@ -360,57 +369,52 @@ mod handoff {
     }
 
     #[test]
-    fn disk_inspection_uses_exact_columns_and_confirmation_binds_every_identifier() {
-        let mut runner = MockRunner::new([
-            output("8589934592\n"),
-            output("acceptance-disk\n"),
-            output("\n"),
-            output("1234abcd\n"),
-        ]);
-        assert_eq!(read_disk_identity(&mut runner, "/dev/vda").unwrap(), disk());
-        assert_eq!(
-            runner
-                .calls()
-                .iter()
-                .map(|call| call.args[1].to_str().unwrap())
-                .collect::<Vec<_>>(),
-            ["SIZE", "SERIAL", "WWN", "PTUUID"]
+    fn confirmation_binds_firmware_disk_geometry_and_install_options() {
+        let mut runner = rustaller::command::SystemRunner;
+        let source = plan();
+        let mut manifest = deployment(&source).manifest;
+        let original = confirmation_for_plan(&mut runner, &source, &manifest).unwrap();
+        assert!(original.starts_with("ERASE /dev/vda "));
+
+        let mut resized = source.clone();
+        resized.system.root_size_mib = Some(4096);
+        assert_ne!(
+            original,
+            confirmation_for_plan(&mut runner, &resized, &manifest).unwrap()
         );
-        assert_eq!(
-            confirmation_for(&disk()),
-            "ERASE /dev/vda 8589934592 SERIAL=acceptance-disk WWN= PTUUID=1234abcd"
+        let mut different_target = source.clone();
+        different_target.target = Target::Alpine;
+        assert_ne!(
+            original,
+            confirmation_for_plan(&mut runner, &different_target, &manifest).unwrap()
         );
-        let mut rescue = plan();
-        rescue.target = Target::Alpine;
-        rescue.hold = Some(1);
-        assert!(confirmation_for_plan(&rescue, &disk()).starts_with("RESCUE "));
-        let mut empty = MockRunner::empty();
-        assert!(read_disk_identity(&mut empty, "/dev/../sda").is_err());
-        assert!(empty.calls().is_empty());
+
+        manifest.boot_mode = BootMode::Efi;
+        assert_ne!(
+            original,
+            confirmation_for_plan(&mut runner, &source, &manifest).unwrap()
+        );
+        manifest.boot_mode = BootMode::Bios;
+        manifest.disk.partitions = vec![(1, 2048, 4096)];
+        assert_ne!(
+            original,
+            confirmation_for_plan(&mut runner, &source, &manifest).unwrap()
+        );
+        manifest.disk.serial.clear();
+        manifest.disk.topology = "pci0000:00/0000:00:05.0/virtio-blk".into();
+        assert!(
+            confirmation_for_plan(&mut runner, &source, &manifest)
+                .unwrap()
+                .starts_with("ERASE-TOPOLOGY /dev/vda ")
+        );
     }
 
     #[test]
-    fn live_disk_serial_falls_back_to_kernel_without_udev() {
-        let mut runner = MockRunner::new([
-            output("8589934592\n"),
-            output("\n"),
-            output("\n"),
-            output("1234abcd\n"),
-            output("acceptance-disk\n"),
-        ]);
-        assert_eq!(read_disk_identity(&mut runner, "/dev/vda").unwrap(), disk());
-        assert_eq!(
-            runner.calls()[4].args[0].to_str().unwrap(),
-            "/sys/class/block/vda/serial"
-        );
-        let mut malformed = MockRunner::new([
-            output("8589934592\n"),
-            output("\n"),
-            output("\n"),
-            output("1234abcd\n"),
-            output("serial-one\nserial-two\n"),
-        ]);
-        assert!(read_disk_identity(&mut malformed, "/dev/vda").is_err());
+    fn disk_inspection_requires_a_direct_block_device_before_running_commands() {
+        let mut empty = MockRunner::empty();
+        assert!(read_disk_identity(&mut empty, "/dev/../sda").is_err());
+        assert!(read_disk_identity(&mut empty, "/dev/null").is_err());
+        assert!(empty.calls().is_empty());
     }
 
     #[test]
@@ -449,15 +453,20 @@ mod handoff {
     }
 
     #[test]
-    fn changed_disk_identity_stops_before_any_download_or_staging() {
+    fn missing_disk_identity_stops_before_any_download_or_staging() {
         let plan = plan();
-        let inventory = deployment(&plan);
-        let mut runner = MockRunner::new([
-            output("8589934592\n"),
-            output("different-disk\n"),
-            output("\n"),
-            output("1234abcd\n"),
-        ]);
+        let mut inventory = deployment(&plan);
+        inventory.manifest.disk.device = "/dev/rustaller-test-missing-disk".into();
+        inventory.confirmation = confirmation_for_plan(
+            &mut rustaller::command::SystemRunner,
+            &plan,
+            &inventory.manifest,
+        )
+        .unwrap();
+        let mut runner = MockRunner::new([output(&format!(
+            "{}  -\n",
+            inventory.confirmation.split_whitespace().last().unwrap()
+        ))]);
         assert!(
             prepare(
                 &mut runner,
@@ -468,7 +477,8 @@ mod handoff {
             )
             .is_err()
         );
-        assert_eq!(runner.calls().len(), 4);
+        assert_eq!(runner.calls().len(), 1);
+        assert_eq!(runner.calls()[0].program, "sha256sum");
     }
 
     #[test]
@@ -836,8 +846,14 @@ mod inspection_preview {
                 serial: "DISK-A".into(),
                 wwn: String::new(),
                 partition_table_id: "OLD".into(),
+                namespace_id: String::new(),
+                topology: String::new(),
+                logical_sector_size: 512,
+                kernel_stamp: (0, 0),
+                partitions: vec![],
             },
             boot_mode: BootMode::Bios,
+            authorization: String::new(),
             alpine_branch: "v3.24".into(),
             debian_codename: "".into(),
             gentoo_stage3: None,
@@ -925,8 +941,14 @@ mod inspection_preview {
                 serial: "offline-id".into(),
                 wwn: String::new(),
                 partition_table_id: String::new(),
+                namespace_id: String::new(),
+                topology: String::new(),
+                logical_sector_size: 512,
+                kernel_stamp: (0, 0),
+                partitions: vec![],
             },
             boot_mode: BootMode::Bios,
+            authorization: String::new(),
             alpine_branch: String::new(),
             debian_codename: String::new(),
             gentoo_stage3: None,

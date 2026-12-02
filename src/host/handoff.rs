@@ -134,6 +134,7 @@ pub fn inspect_inventory<R: CommandRunner>(
     let manifest = DeploymentManifest {
         disk: read_disk_identity(runner, &device)?,
         boot_mode,
+        authorization: String::new(),
         alpine_branch: String::new(),
         debian_codename: String::new(),
         gentoo_stage3: None,
@@ -187,6 +188,7 @@ pub fn discover<R: CommandRunner>(
         "kexec",
         "ip",
         "lsblk",
+        "blkid",
         "sha256sum",
         "ssh-keygen",
     ] {
@@ -223,6 +225,11 @@ pub fn discover<R: CommandRunner>(
     disk::validate_target_disk_path(Path::new(&device))
         .map_err(|_| HandoffError::Invalid("selected disk is not a block device"))?;
     let identity = read_disk_identity(runner, &device)?;
+    if !identity.has_binding() {
+        return Err(HandoffError::Invalid(
+            "target disk needs a device identifier or a stable controller slot with a partition-table ID",
+        ));
+    }
     crate::shared::storage::validate_disk_geometry(runner, &device, boot_mode).map_err(|_| {
         HandoffError::Invalid(
             "disk is read-only or its logical sector size is unsupported for this firmware",
@@ -272,6 +279,7 @@ pub fn discover<R: CommandRunner>(
     let manifest = DeploymentManifest {
         disk: identity,
         boot_mode,
+        authorization: String::new(),
         alpine_branch: alpine.branch.clone(),
         debian_codename,
         gentoo_stage3,
@@ -285,7 +293,7 @@ pub fn discover<R: CommandRunner>(
             HandoffError::Invalid("incompatible inherited network and target policy")
         })?;
     }
-    let confirmation = confirmation_for_plan(plan, &manifest.disk);
+    let confirmation = confirmation_for_plan(runner, plan, &manifest)?;
     Ok(HostDeployment {
         manifest,
         confirmation,
@@ -304,18 +312,61 @@ pub fn detect_init(executable: &Path) -> Result<HostInit, HandoffError> {
     }
 }
 
-pub fn confirmation_for(disk: &DiskIdentity) -> String {
-    format!(
-        "ERASE {} {} SERIAL={} WWN={} PTUUID={}",
-        disk.device, disk.size_bytes, disk.serial, disk.wwn, disk.partition_table_id
-    )
-}
-pub fn confirmation_for_plan(plan: &InstallPlan, disk: &DiskIdentity) -> String {
-    if plan.hold == Some(1) {
-        confirmation_for(disk).replacen("ERASE ", "RESCUE ", 1)
+pub fn confirmation_for_plan<R: CommandRunner>(
+    runner: &mut R,
+    plan: &InstallPlan,
+    manifest: &DeploymentManifest,
+) -> Result<String, HandoffError> {
+    let disk = &manifest.disk;
+    let action = if plan.hold == Some(1) {
+        "RESCUE"
+    } else if disk.has_device_identifier() {
+        "ERASE"
     } else {
-        confirmation_for(disk)
+        "ERASE-TOPOLOGY"
+    };
+    // Normalize host-resolved fields that do not affect disk authorization.
+    // Include optional FRP use without transmitting its configuration.
+    let mut normalized = plan.clone();
+    normalized.target_disk = Some(disk.device.clone());
+    normalized.post_install.hostname = None;
+    normalized.ssh_keys.clear();
+    let frp = normalized.frpc_config.take().is_some();
+    let mut input = crate::codec::encode_plan(&normalized)
+        .map_err(|_| HandoffError::Invalid("cannot encode disk authorization plan"))?;
+    input.extend_from_slice(b"rustaller disk authorization v2\0");
+    input.push(u8::from(frp));
+    input.push(u8::from(manifest.boot_mode == BootMode::Efi));
+    for part in [
+        &disk.device,
+        &disk.serial,
+        &disk.wwn,
+        &disk.namespace_id,
+        &disk.topology,
+        &disk.partition_table_id,
+    ] {
+        input.extend_from_slice(&(part.len() as u32).to_le_bytes());
+        input.extend_from_slice(part.as_bytes());
     }
+    input.extend_from_slice(&disk.size_bytes.to_le_bytes());
+    input.extend_from_slice(&disk.logical_sector_size.to_le_bytes());
+    input.extend_from_slice(&disk.kernel_stamp.0.to_le_bytes());
+    input.extend_from_slice(&disk.kernel_stamp.1.to_le_bytes());
+    for &(number, start, len) in &disk.partitions {
+        input.extend_from_slice(&number.to_le_bytes());
+        input.extend_from_slice(&start.to_le_bytes());
+        input.extend_from_slice(&len.to_le_bytes());
+    }
+    let output = capture(
+        runner,
+        &spec("sha256sum", ["-"], "disk-authorization").stdin(CommandInput::Bytes(input)),
+    )?;
+    let digest = output
+        .trim_end()
+        .strip_suffix("  -")
+        .filter(|value| value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or(HandoffError::Invalid("invalid disk authorization digest"))?;
+    Ok(format!("{action} {} {digest}", disk.device))
 }
 
 fn validate_boot_mode(plan: &InstallPlan, running: BootMode) -> Result<(), HandoffError> {
@@ -331,62 +382,190 @@ pub fn read_disk_identity<R: CommandRunner>(
     runner: &mut R,
     device: &str,
 ) -> Result<DiskIdentity, HandoffError> {
+    Ok(observe_disk(runner, device)?.0)
+}
+
+pub(crate) fn observe_disk<R: CommandRunner>(
+    runner: &mut R,
+    device: &str,
+) -> Result<(DiskIdentity, disk::KernelDisk), HandoffError> {
     if !valid_device(device) {
         return Err(HandoffError::Invalid("unsafe disk device path"));
     }
-    let mut values = Vec::new();
-    for column in ["SIZE", "SERIAL", "WWN", "PTUUID"] {
-        let text = capture(
-            runner,
-            &spec(
-                "lsblk",
-                ["-dnbro", column, "--", device],
-                "handoff-disk-identity",
-            ),
-        )?;
-        if text.lines().count() > 1 || text.trim().len() > 256 {
-            return Err(HandoffError::Invalid("ambiguous disk identity"));
-        }
-        values.push(text.trim().to_owned());
-    }
-    // Minimal Live systems may not run udev, leaving lsblk SERIAL empty even
-    // though the kernel exports the same stable serial used by the source OS.
-    // Keep every supplied identity comparison mandatory; never fall back to a
-    // device name or partition-table UUID alone.
-    if values[1].is_empty() {
-        let name = device.strip_prefix("/dev/").expect("validated device");
-        for path in [
-            format!("/sys/class/block/{name}/serial"),
-            format!("/sys/class/block/{name}/device/serial"),
-        ] {
-            if let Ok(text) = capture(
-                runner,
-                &spec("cat", [path.as_str()], "handoff-disk-sysfs-serial"),
-            ) {
-                let serial = text.trim();
-                if text.lines().count() > 1
-                    || serial.len() > 256
-                    || serial.chars().any(char::is_control)
-                {
-                    return Err(HandoffError::Invalid("ambiguous disk identity"));
-                }
-                if !serial.is_empty() {
-                    values[1] = serial.to_owned();
-                    break;
-                }
-            }
+    let kernel = disk::KernelDisk::read(Path::new(device))?;
+    let partitions = kernel.partitions()?;
+    let sysfs = kernel.sysfs_path();
+    let properties = capture(
+        runner,
+        &spec(
+            "lsblk",
+            ["-dnbPo", "SIZE,SERIAL,WWN", "--", device],
+            "handoff-disk-identity",
+        ),
+    )?;
+    let [size, mut serial, wwn] = parse_disk_properties(&properties)?;
+    let partition_table_id = probe_partition_table_id(runner, device)?;
+    let wwid = disk::read_sysfs_identifier(&sysfs.join("wwid"))?;
+    let nsid = disk::read_sysfs_identifier(&sysfs.join("nsid"))?;
+    let namespace_id = if !nsid.is_empty()
+        && ["eui.", "uuid.", "nguid.", "naa."]
+            .iter()
+            .any(|prefix| wwid.starts_with(prefix))
+    {
+        normalize_hardware_id(&wwid)
+    } else {
+        String::new()
+    };
+    // Prefer values common to udev and mdev boots. Virtio and SATA expose
+    // serial in different attributes and older virtio kernels may omit it.
+    for key in ["serial", "device/serial"] {
+        let native = disk::read_sysfs_identifier(&sysfs.join(key))?;
+        if !native.is_empty() {
+            serial = native;
+            break;
         }
     }
-    let size_bytes = values[0]
-        .parse()
-        .map_err(|_| HandoffError::Invalid("invalid disk byte size"))?;
-    Ok(DiskIdentity {
+    if kernel != disk::KernelDisk::read(Path::new(device))?
+        || partitions != kernel.partitions()?
+        || size.parse::<u64>().ok() != Some(kernel.size_bytes)
+    {
+        return Err(HandoffError::Invalid(
+            "kernel disk inventory changed during observation",
+        ));
+    }
+    let identity = DiskIdentity {
         device: device.into(),
-        size_bytes,
-        serial: values[1].clone(),
-        wwn: values[2].clone(),
-        partition_table_id: values[3].clone(),
-    })
+        size_bytes: kernel.size_bytes,
+        serial: usable_serial(serial),
+        wwn: if !nsid.is_empty() {
+            // A controller serial can describe multiple NVMe namespaces.
+            // Use a real namespace identifier and the namespace topology.
+            String::new()
+        } else if wwid.starts_with("naa.") || wwid.starts_with("eui.") {
+            normalize_hardware_id(&wwid)
+        } else {
+            normalize_hardware_id(&wwn)
+        },
+        partition_table_id,
+        namespace_id,
+        topology: disk::stable_topology(sysfs, &nsid),
+        logical_sector_size: kernel.logical_sector_size,
+        kernel_stamp: kernel.stamp(),
+        partitions,
+    };
+    // Native NVMe serial is a controller identifier. It cannot authorize a
+    // particular namespace by itself even if only one happens to be visible.
+    let identity = if !nsid.is_empty() && identity.namespace_id.is_empty() {
+        DiskIdentity {
+            serial: String::new(),
+            ..identity
+        }
+    } else {
+        identity
+    };
+    Ok((identity, kernel))
+}
+
+fn probe_partition_table_id<R: CommandRunner>(
+    runner: &mut R,
+    device: &str,
+) -> Result<String, HandoffError> {
+    // Probe the disk directly. The udev or blkid cache may hold an ID from a
+    // previous instance of this Linux device name.
+    let command = spec(
+        "blkid",
+        ["-p", "-s", "PTUUID", "-o", "value", "--", device],
+        "disk-probe-partition-table-id",
+    )
+    .stdout_mode(OutputMode::Capture)
+    .stderr_mode(OutputMode::Discard);
+    let output = runner.run(&command)?;
+    if matches!(output.status, Some(0 | 2)) && output.stdout.is_empty() {
+        return Ok(String::new());
+    }
+    let id = std::str::from_utf8(&output.stdout)
+        .map_err(|_| HandoffError::Invalid("invalid probed partition-table ID"))?
+        .trim_end_matches('\n');
+    if output.status != Some(0) || !crate::shared::storage::valid_uuid(id) {
+        return Err(HandoffError::Invalid(
+            "ambiguous or invalid probed partition-table ID",
+        ));
+    }
+    Ok(id.to_owned())
+}
+
+fn parse_disk_properties(text: &str) -> Result<[String; 3], HandoffError> {
+    let fail = || HandoffError::Invalid("malformed whole-disk identity from lsblk");
+    let mut rest = text.trim_end_matches('\n');
+    let mut values = [String::new(), String::new(), String::new()];
+    for (index, (field, value)) in ["SIZE=", "SERIAL=", "WWN="]
+        .into_iter()
+        .zip(&mut values)
+        .enumerate()
+    {
+        let quoted = rest
+            .strip_prefix(field)
+            .and_then(|value| value.strip_prefix('"'))
+            .ok_or_else(fail)?;
+        let (raw, tail) = quoted.split_once('"').ok_or_else(fail)?;
+        let mut decoded = Vec::with_capacity(raw.len());
+        let mut bytes = raw.as_bytes().iter().copied();
+        while let Some(byte) = bytes.next() {
+            if byte != b'\\' {
+                decoded.push(byte);
+                continue;
+            }
+            let hex = |b: u8| char::from(b).to_digit(16).map(|n| n as u8);
+            if bytes.next() != Some(b'x') {
+                return Err(fail());
+            }
+            let high = bytes.next().and_then(hex).ok_or_else(fail)?;
+            let low = bytes.next().and_then(hex).ok_or_else(fail)?;
+            decoded.push((high << 4) | low);
+        }
+        let decoded = String::from_utf8(decoded).map_err(|_| fail())?;
+        if decoded.len() > 256 || decoded.chars().any(char::is_control) {
+            return Err(fail());
+        }
+        *value = decoded.trim().to_owned();
+        rest = if index == 2 {
+            tail
+        } else {
+            tail.strip_prefix(' ').ok_or_else(fail)?
+        };
+    }
+    if !rest.is_empty() {
+        return Err(fail());
+    }
+    Ok(values)
+}
+
+fn usable_serial(value: String) -> String {
+    if value.eq_ignore_ascii_case("unknown")
+        || value.eq_ignore_ascii_case("none")
+        || value.eq_ignore_ascii_case("n/a")
+        || value.bytes().all(|b| b == b'0')
+    {
+        String::new()
+    } else {
+        value
+    }
+}
+
+fn normalize_hardware_id(value: &str) -> String {
+    let value = value.to_ascii_lowercase();
+    let id = ["0x", "naa.", "eui.", "nguid.", "uuid."]
+        .iter()
+        .find_map(|prefix| value.strip_prefix(prefix))
+        .unwrap_or(&value);
+    if id.len() >= 16
+        && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+        && id.bytes().any(|b| b.is_ascii_hexdigit() && b != b'0')
+    {
+        id.into()
+    } else {
+        String::new()
+    }
 }
 
 pub use super::network::{collect_network, parse_addresses, parse_default_gateway};
@@ -423,7 +602,7 @@ pub fn prepare<R: CommandRunner>(
         ));
     }
     if confirmation != deployment.confirmation
-        || confirmation != confirmation_for_plan(plan, &deployment.manifest.disk)
+        || confirmation != confirmation_for_plan(runner, plan, &deployment.manifest)?
     {
         return Err(HandoffError::Invalid(
             "handoff confirmation does not match this action and device identity",
@@ -552,11 +731,12 @@ fn prepare_with_transport<R: CommandRunner>(
     }
     initrd::install_worker_and_plan(&overlay, &resolved, worker)
         .map_err(|_| HandoffError::Invalid("cannot stage matching worker and private plan"))?;
-    write_manifest(
-        &overlay.join("configs/deployment.manifest"),
-        &deployment.manifest,
-    )
-    .map_err(|_| HandoffError::Invalid("cannot stage deployment manifest"))?;
+    let mut authorized = deployment.manifest.clone();
+    authorized
+        .authorization
+        .clone_from(&deployment.confirmation);
+    write_manifest(&overlay.join("configs/deployment.manifest"), &authorized)
+        .map_err(|_| HandoffError::Invalid("cannot stage deployment manifest"))?;
     fs::copy(&modloop, overlay.join("modloop-virt"))?;
     private_file(&overlay.join("etc/.default_boot_services"), b"", 0o600)?;
     // A provider's attached cidata disk must not inject tiny-cloud services or
@@ -620,7 +800,7 @@ fn prepare_with_transport<R: CommandRunner>(
         .map_err(|_| HandoffError::Invalid("unsupported Alpine initrd network anchor"))?;
     write_manifest(
         &initrd_root.join("configs/deployment.manifest"),
-        &deployment.manifest,
+        &authorized,
     )
     .map_err(|_| HandoffError::Invalid("cannot stage initrd deployment manifest"))?;
     if resolved.system.dns.mode == crate::config::DnsMode::Auto {
@@ -1567,6 +1747,11 @@ mod tests {
                     serial: "test-disk".into(),
                     wwn: String::new(),
                     partition_table_id: "01234567".into(),
+                    namespace_id: String::new(),
+                    topology: String::new(),
+                    logical_sector_size: 512,
+                    kernel_stamp: (0, 0),
+                    partitions: vec![],
                 },
                 init,
                 boot_mode: BootMode::Bios,

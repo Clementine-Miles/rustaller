@@ -3,7 +3,8 @@
 use crate::command::{CommandError, CommandRunner, CommandSpec, OutputMode, run_checked};
 use crate::deployment::{DeploymentError, DeploymentManifest, DiskIdentity, read_manifest};
 use crate::fsutil::effective_uid;
-use crate::host::handoff::read_disk_identity;
+use crate::host::disk::{KernelBlock, KernelDisk, device_number, partition_geometry};
+use crate::host::handoff::{confirmation_for_plan, observe_disk};
 use crate::host::lifecycle::{LifecycleError, LiveBoundary};
 use crate::plan_file::PrivatePlanFile;
 use crate::shared::storage::{DiskLayout, PartitionEnvironment, create_partitions};
@@ -11,10 +12,11 @@ use crate::targets::install::{self, InstallError};
 use crate::worker::live::{
     LivePreflightError, ValidatedLivePlan, parse_free_memory_mb, validate_live_plan,
 };
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt};
+use std::os::unix::ffi::OsStringExt;
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -28,6 +30,7 @@ pub enum LiveInstallError {
     Invalid(&'static str),
     Filesystem(io::Error),
     Deployment(DeploymentError),
+    Authorization(crate::host::handoff::HandoffError),
     Preflight(LivePreflightError),
     Network(super::initrd_network::InitrdNetworkError),
     Command(CommandError),
@@ -41,6 +44,7 @@ impl std::fmt::Display for LiveInstallError {
             Self::Invalid(reason) => write!(f, "Live installation stopped: {reason}"),
             Self::Filesystem(e) => write!(f, "Live installation filesystem error: {e}"),
             Self::Deployment(e) => e.fmt(f),
+            Self::Authorization(e) => e.fmt(f),
             Self::Preflight(e) => e.fmt(f),
             Self::Network(e) => e.fmt(f),
             Self::Command(e) => e.fmt(f),
@@ -123,6 +127,15 @@ pub fn run_from_files<R: CommandRunner>(
     let plan = plan_file.read().map_err(LivePreflightError::from)?;
     plan_file.persist();
     let manifest = read_manifest(manifest_path)?;
+    if manifest.authorization.is_empty()
+        || confirmation_for_plan(runner, &plan, &manifest)
+            .map_err(LiveInstallError::Authorization)?
+            != manifest.authorization
+    {
+        return Err(LiveInstallError::Invalid(
+            "private plan does not match the source installation authorization",
+        ));
+    }
     let plan = validate_live_plan(
         plan,
         architecture.trim(),
@@ -156,7 +169,7 @@ pub fn run_from_files<R: CommandRunner>(
     super::initrd_network::verify_live_network(runner, plan.plan(), &manifest)
         .map_err(LiveInstallError::Network)?;
     let disk = select_bound_disk(runner, &manifest.disk)?;
-    verify_unmounted_disk(runner, &disk.device)?;
+    verify_unmounted_disk(runner, &disk)?;
     crate::host::preflight::validate_virtualization(Path::new("/"))
         .map_err(LiveInstallError::Invalid)?;
     let firmware = crate::host::preflight::inspect_firmware(Path::new("/"))
@@ -177,27 +190,22 @@ pub fn run_from_files<R: CommandRunner>(
         crate::RUNTIME_VERSION,
     )?;
     install::validate_install_options(&rebound, &manifest)?;
-    // Re-read identity and mount/swap inventory at the destructive boundary.
-    let current = read_disk_identity(runner, &disk.device)
-        .map_err(|_| LiveInstallError::Invalid("cannot revalidate the selected block device"))?;
-    if !same_physical_disk(&manifest.disk, &current) {
-        return Err(LiveInstallError::Invalid(
-            "target disk identity changed before partitioning",
-        ));
-    }
-    verify_unmounted_disk(runner, &disk.device)?;
     let root = Path::new("/os");
-    crate::shared::storage::validate_disk_geometry(runner, &disk.device, firmware)?;
-    if fs::symlink_metadata(root).is_ok() {
-        return Err(LiveInstallError::Invalid(
-            "the target mount directory already exists",
-        ));
+    match fs::symlink_metadata(root) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+        Ok(_) => {
+            return Err(LiveInstallError::Invalid(
+                "the target mount directory already exists",
+            ));
+        }
     }
     let name = disk
         .device
         .strip_prefix("/dev/")
         .ok_or(LiveInstallError::Invalid("invalid bound whole-disk path"))?;
-    let layout = DiskLayout::new(&rebound, name, manifest.boot_mode, disk.size_bytes)?;
+    let layout =
+        DiskLayout::new(&rebound, name, manifest.boot_mode, disk.size_bytes)?.bind(&disk.kernel)?;
     let environment = PartitionEnvironment {
         has_partprobe: program_exists("partprobe"),
         has_partx: program_exists("partx"),
@@ -205,6 +213,21 @@ pub fn run_from_files<R: CommandRunner>(
             .is_dir()
             .then(|| PathBuf::from("/dev/disk")),
     };
+    // Repeat the complete candidate selection and check that the selected
+    // gendisk, its partition geometry and its usage have not changed.
+    if select_bound_disk(runner, &manifest.disk)? != disk {
+        return Err(LiveInstallError::Invalid(
+            "target disk identity changed before partitioning",
+        ));
+    }
+    verify_unmounted_disk(runner, &disk)?;
+    crate::shared::storage::validate_disk_geometry(runner, &disk.device, firmware)?;
+    if disk.kernel.partitions()? != disk.partitions {
+        return Err(LiveInstallError::Invalid(
+            "target partition geometry changed before erasure",
+        ));
+    }
+    disk.kernel.verify_idle()?;
     if !boundary.start_erasure()? {
         announce("Installation cancelled before the disk erasure boundary.");
         return Ok(InstallOutcome::Rescue);
@@ -251,7 +274,7 @@ pub fn cancel_live<R: CommandRunner>(runner: &mut R) -> Result<&'static str, Lif
             ));
         }
         let disk = select_bound_disk(runner, &manifest.disk)?;
-        verify_unmounted_disk(runner, &disk.device)?;
+        verify_unmounted_disk(runner, &disk)?;
         let firmware = crate::host::preflight::inspect_firmware(Path::new("/"))
             .map_err(LiveInstallError::Invalid)?;
         if firmware != manifest.boot_mode {
@@ -352,6 +375,7 @@ fn install_mounted<R: CommandRunner>(
     assets: &install::PreparedAssets,
     layout: &DiskLayout,
 ) -> Result<(), LiveInstallError> {
+    layout.verify_mounts(root)?;
     let root_uuid = filesystem_uuid(runner, &layout.root_partition())?;
     let efi_uuid = filesystem_uuid(runner, &layout.boot_partition())?;
     crate::targets::boot::verify_mount(runner, root, &efi_uuid)
@@ -376,21 +400,38 @@ pub fn validate_live_root(filesystem: &str) -> Result<(), LiveInstallError> {
     }
 }
 pub fn same_physical_disk(expected: &DiskIdentity, found: &DiskIdentity) -> bool {
-    expected.size_bytes == found.size_bytes
-        && (!expected.serial.is_empty()
-            || !expected.wwn.is_empty()
-            || !expected.partition_table_id.is_empty())
-        && (expected.serial.is_empty() || expected.serial == found.serial)
-        && (expected.wwn.is_empty() || expected.wwn.eq_ignore_ascii_case(&found.wwn))
-        && (expected.partition_table_id.is_empty()
-            || expected
-                .partition_table_id
-                .eq_ignore_ascii_case(&found.partition_table_id))
+    expected.same_physical_disk(found)
 }
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct ResolvedLiveDisk {
+    identity: DiskIdentity,
+    kernel: KernelDisk,
+}
+
+impl ResolvedLiveDisk {
+    pub fn sysfs_path(&self) -> &Path {
+        self.kernel.sysfs_path()
+    }
+}
+
+impl std::ops::Deref for ResolvedLiveDisk {
+    type Target = DiskIdentity;
+
+    fn deref(&self) -> &Self::Target {
+        &self.identity
+    }
+}
+
 pub fn select_bound_disk<R: CommandRunner>(
     runner: &mut R,
     expected: &DiskIdentity,
-) -> Result<DiskIdentity, LiveInstallError> {
+) -> Result<ResolvedLiveDisk, LiveInstallError> {
+    if !expected.has_binding() {
+        return Err(LiveInstallError::Invalid(
+            "the source disk has no acceptable identity binding",
+        ));
+    }
     let inventory = capture(
         runner,
         "lsblk",
@@ -406,10 +447,10 @@ pub fn select_bound_disk<R: CommandRunner>(
         if fields[1] != "disk" {
             continue;
         }
-        let found = read_disk_identity(runner, fields[0])
+        let (identity, kernel) = observe_disk(runner, fields[0])
             .map_err(|_| LiveInstallError::Invalid("cannot read whole-disk identity"))?;
-        if same_physical_disk(expected, &found) {
-            matches.push(found);
+        if expected.topology_matches(&identity) && expected.serial_matches(&identity) {
+            matches.push(ResolvedLiveDisk { identity, kernel });
         }
     }
     if matches.len() != 1 {
@@ -417,20 +458,24 @@ pub fn select_bound_disk<R: CommandRunner>(
             "the approved stable disk identity is missing or ambiguous",
         ));
     }
-    Ok(matches.remove(0))
-}
-pub fn verify_unmounted_disk<R: CommandRunner>(
-    runner: &mut R,
-    device: &str,
-) -> Result<(), LiveInstallError> {
-    if !device.strip_prefix("/dev/").is_some_and(|name| {
-        !name.is_empty()
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-    }) {
-        return Err(LiveInstallError::Invalid("invalid whole-disk device"));
+    let found = matches.remove(0);
+    if !same_physical_disk(expected, &found) {
+        return Err(LiveInstallError::Invalid(
+            "the approved disk capacity, logical sectors or partition table changed",
+        ));
     }
+    found.kernel.require_live_sequence()?;
+    found.kernel.verify()?;
+    Ok(found)
+}
+
+fn verify_unmounted_disk<R: CommandRunner>(
+    runner: &mut R,
+    disk: &ResolvedLiveDisk,
+) -> Result<(), LiveInstallError> {
+    let device = disk.device.as_str();
+    disk.kernel.verify()?;
+    disk.kernel.verify_no_holders()?;
     let inventory = capture(
         runner,
         "lsblk",
@@ -438,19 +483,83 @@ pub fn verify_unmounted_disk<R: CommandRunner>(
         "live-check-target-descendants",
     )?;
     let descendants = parse_unmounted_descendants(&inventory, device)?;
+    let mut device_ids = vec![disk.kernel.stamp().0];
+    let mut geometries = Vec::new();
+    for path in descendants.iter().filter(|path| path.as_str() != device) {
+        let part = KernelBlock::read(Path::new(path))?;
+        if part.sysfs.parent() != Some(disk.sysfs_path()) || device_ids.contains(&part.dev) {
+            return Err(LiveInstallError::Invalid(
+                "target partition parent is missing or ambiguous",
+            ));
+        }
+        part.verify_no_holders()?;
+        let geometry = partition_geometry(&part.sysfs)?.ok_or(LiveInstallError::Invalid(
+            "target descendant is not a kernel partition",
+        ))?;
+        geometries.push(geometry);
+        device_ids.push(part.dev);
+    }
+    geometries.sort_unstable();
+    if geometries != disk.partitions {
+        return Err(LiveInstallError::Invalid(
+            "target partition inventories disagree",
+        ));
+    }
     let swaps = fs::read_to_string("/proc/swaps")?;
     reject_target_swaps(&descendants, &swaps)?;
+    for line in swaps.lines().skip(1) {
+        let source = line
+            .split_whitespace()
+            .next()
+            .expect("swap entry checked above");
+        let path = PathBuf::from(proc_path(source)?);
+        let metadata = fs::metadata(path)?;
+        let dev = if metadata.file_type().is_block_device() {
+            metadata.rdev()
+        } else {
+            metadata.dev()
+        };
+        if device_ids.contains(&dev) {
+            return Err(LiveInstallError::Invalid(
+                "target disk has active swap under an alias",
+            ));
+        }
+    }
+    let numbers: Vec<_> = device_ids.into_iter().map(device_number).collect();
     let mountinfo = fs::read_to_string("/proc/self/mountinfo")?;
     if mountinfo.lines().any(|line| {
-        line.split_once(" - ")
-            .and_then(|(_, rest)| rest.split_whitespace().nth(1))
-            .is_some_and(|source| descendants.iter().any(|path| path == source))
+        line.split_whitespace()
+            .nth(2)
+            .is_some_and(|number| numbers.iter().any(|dev| dev == number))
     }) {
         return Err(LiveInstallError::Invalid(
             "a target block-device descendant is still mounted",
         ));
     }
+    disk.kernel.verify()?;
     Ok(())
+}
+
+fn proc_path(source: &str) -> Result<OsString, LiveInstallError> {
+    let mut chars = source.bytes();
+    let mut decoded = Vec::with_capacity(source.len());
+    let invalid = || LiveInstallError::Invalid("invalid escaped swap inventory path");
+    while let Some(byte) = chars.next() {
+        if byte == b'\\' {
+            let digit = |value: u8| value.checked_sub(b'0').filter(|&d| d < 8);
+            let high = chars
+                .next()
+                .and_then(digit)
+                .filter(|&d| d < 4)
+                .ok_or_else(invalid)?;
+            let mid = chars.next().and_then(digit).ok_or_else(invalid)?;
+            let low = chars.next().and_then(digit).ok_or_else(invalid)?;
+            decoded.push(high * 64 + mid * 8 + low);
+        } else {
+            decoded.push(byte);
+        }
+    }
+    Ok(OsString::from_vec(decoded))
 }
 pub fn parse_unmounted_descendants(
     output: &str,

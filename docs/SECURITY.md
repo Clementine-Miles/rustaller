@@ -25,10 +25,19 @@ does not authenticate complete payloads/signatures or prove installation success
 
 ## Disk and execution isolation
 
-The host reports complete disk identity and an action-bound confirmation token.
-Before destructive operations, Live rebinds stable identifiers, rejects ambiguity
-and rechecks size, sectors, writable state, mounts, active swap and RAM. Device
-names alone never authorize erasure. Confirmation is explicit, not a generic yes.
+The confirmation token binds the action, firmware, target and installation
+parameters to the source disk observations. Normal erasure authorization uses
+a device serial, WWN or NVMe namespace identifier. Stable controller topology
+is also checked when available. If a provider exposes none of these device
+identifiers, `ERASE-TOPOLOGY` explicitly authorizes reduced confidence using
+the same stable PCI storage endpoint, probed partition-table ID, capacity,
+logical sector size and kernel partition extents. This evidence cannot distinguish
+an identical clone presented at the same controller endpoint across kexec.
+Live requires a unique candidate and repeats selection immediately before
+erasure. It checks kernel device numbers, disk sequence, partition geometry,
+writability, mounts, active swap and block holders. Formatting and mounts also
+check partition parentage against the bound kernel disk. BIOS embedding checks
+the opened block descriptor against the bound kernel disk sequence.
 Only Linux x86_64 and supported firmware/kexec environments pass preflight.
 
 Live must be the private Alpine memory environment. Target operations use an

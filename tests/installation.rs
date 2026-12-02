@@ -180,8 +180,14 @@ mod live_install {
                 serial: "rustaller-test-disk".into(),
                 wwn: "".into(),
                 partition_table_id: "aabbccdd".into(),
+                namespace_id: String::new(),
+                topology: String::new(),
+                logical_sector_size: 512,
+                kernel_stamp: (0, 0),
+                partitions: vec![],
             },
             boot_mode: BootMode::Bios,
+            authorization: String::new(),
             alpine_branch: "v3.24".into(),
             debian_codename: "trixie".into(),
             gentoo_stage3: None,
@@ -259,6 +265,31 @@ mod live_install {
         unbound.serial.clear();
         unbound.partition_table_id.clear();
         assert!(!same_physical_disk(&unbound, &expected));
+    }
+
+    #[test]
+    fn degraded_rebinding_requires_controller_slot_table_id_and_geometry() {
+        let mut source = manifest();
+        source.disk.serial.clear();
+        source.disk.partitions = vec![(1, 2048, 8192)];
+        let mut clone = source.disk.clone();
+        clone.device = "/dev/vdb".into();
+        assert!(source.validate_inventory().is_err());
+        assert!(!same_physical_disk(&source.disk, &clone));
+
+        source.disk.topology = "pci0000:00/0000:00:04.0/virtio-blk".into();
+        clone.topology = "pci0000:00/0000:00:05.0/virtio-blk".into();
+        assert!(source.validate_inventory().is_ok());
+        assert!(!same_physical_disk(&source.disk, &clone));
+
+        clone.topology.clone_from(&source.disk.topology);
+        clone.kernel_stamp = (17, 42);
+        assert!(same_physical_disk(&source.disk, &clone));
+        clone.partitions[0].1 += 512;
+        assert!(!same_physical_disk(&source.disk, &clone));
+        clone.partitions.clone_from(&source.disk.partitions);
+        clone.logical_sector_size = 4096;
+        assert!(!same_physical_disk(&source.disk, &clone));
     }
 
     #[test]

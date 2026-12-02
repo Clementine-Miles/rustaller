@@ -8,7 +8,7 @@ use std::net::IpAddr;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 
-const MAGIC: &[u8] = b"RDEPLOY\0\x01\0";
+const MAGIC: &[u8] = b"RDEPLOY\0\x02\0";
 const MAX_SIZE: usize = 128 * 1024;
 const MAX_FIELD: usize = 8192;
 
@@ -19,6 +19,50 @@ pub struct DiskIdentity {
     pub serial: String,
     pub wwn: String,
     pub partition_table_id: String,
+    pub namespace_id: String,
+    pub topology: String,
+    pub logical_sector_size: u32,
+    /// Source-kernel device number and sequence. The sequence may be zero on
+    /// older source kernels. These values are meaningful within one boot.
+    pub kernel_stamp: (u64, u64),
+    /// Partition number, start, and length in the kernel's 512-byte units.
+    pub partitions: Vec<(u32, u64, u64)>,
+}
+
+impl DiskIdentity {
+    pub fn has_device_identifier(&self) -> bool {
+        !self.serial.is_empty() || !self.wwn.is_empty() || !self.namespace_id.is_empty()
+    }
+
+    pub fn has_binding(&self) -> bool {
+        self.has_device_identifier()
+            || (!self.topology.is_empty() && !self.partition_table_id.is_empty())
+    }
+
+    pub fn same_physical_disk(&self, found: &Self) -> bool {
+        self.has_binding()
+            && self.size_bytes == found.size_bytes
+            && self.logical_sector_size == found.logical_sector_size
+            && self.partitions == found.partitions
+            && self.topology_matches(found)
+            && self.serial_matches(found)
+            && (self.partition_table_id.is_empty()
+                || self
+                    .partition_table_id
+                    .eq_ignore_ascii_case(&found.partition_table_id))
+    }
+
+    pub(crate) fn topology_matches(&self, found: &Self) -> bool {
+        self.topology.is_empty() || self.topology == found.topology
+    }
+
+    /// Treat a collision on the entire expected device-identifier set as
+    /// ambiguous even when mutable partition data would disambiguate it.
+    pub(crate) fn serial_matches(&self, found: &Self) -> bool {
+        (self.serial.is_empty() || self.serial == found.serial)
+            && (self.wwn.is_empty() || self.wwn.eq_ignore_ascii_case(&found.wwn))
+            && (self.namespace_id.is_empty() || self.namespace_id == found.namespace_id)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -76,6 +120,9 @@ pub(crate) fn valid_unicast(address: IpAddr, v6: bool) -> bool {
 pub struct DeploymentManifest {
     pub disk: DiskIdentity,
     pub boot_mode: BootMode,
+    /// Exact source confirmation for this installation plan. Empty in an
+    /// inspection-only inventory.
+    pub authorization: String,
     /// Official Alpine repository branch, for example v3.24.
     pub alpine_branch: String,
     pub debian_codename: String,
@@ -140,16 +187,36 @@ impl DeploymentManifest {
             &self.disk.serial,
             &self.disk.wwn,
             &self.disk.partition_table_id,
+            &self.disk.namespace_id,
+            &self.disk.topology,
         ] {
             if value.len() > 256 || value.chars().any(char::is_control) {
                 return Err(fail("disk identity value"));
             }
         }
-        if self.disk.serial.is_empty()
-            && self.disk.wwn.is_empty()
-            && self.disk.partition_table_id.is_empty()
+        if !self.disk.has_binding() {
+            return Err(fail(
+                "disk needs a serial, WWN, NVMe namespace ID, or matching stable topology and partition-table ID",
+            ));
+        }
+        if !matches!(self.disk.logical_sector_size, 512 | 4096)
+            || self.disk.partitions.len() > 256
+            || self
+                .disk
+                .partitions
+                .windows(2)
+                .any(|pair| pair[0].0 >= pair[1].0)
+            || self.disk.partitions.iter().any(|&(number, start, len)| {
+                number == 0
+                    || len == 0
+                    || start
+                        .checked_add(len)
+                        .is_none_or(|end| end > self.disk.size_bytes / 512)
+            })
+            || self.authorization.len() > 256
+            || self.authorization.chars().any(char::is_control)
         {
-            return Err(fail("no stable disk identifier"));
+            return Err(fail("disk geometry or authorization"));
         }
         if self.network.is_empty() || self.network.len() > 16 {
             return Err(fail("network interface count"));
@@ -248,11 +315,23 @@ pub fn encode_manifest(manifest: &DeploymentManifest) -> Result<Vec<u8>, Deploym
         &manifest.disk.serial,
         &manifest.disk.wwn,
         &manifest.disk.partition_table_id,
+        &manifest.disk.namespace_id,
+        &manifest.disk.topology,
     ] {
         put(&mut bytes, value)?;
     }
     bytes.extend_from_slice(&manifest.disk.size_bytes.to_le_bytes());
+    bytes.extend_from_slice(&manifest.disk.logical_sector_size.to_le_bytes());
+    bytes.extend_from_slice(&manifest.disk.kernel_stamp.0.to_le_bytes());
+    bytes.extend_from_slice(&manifest.disk.kernel_stamp.1.to_le_bytes());
+    bytes.extend_from_slice(&(manifest.disk.partitions.len() as u32).to_le_bytes());
+    for &(number, start, length) in &manifest.disk.partitions {
+        bytes.extend_from_slice(&number.to_le_bytes());
+        bytes.extend_from_slice(&start.to_le_bytes());
+        bytes.extend_from_slice(&length.to_le_bytes());
+    }
     bytes.push(u8::from(manifest.boot_mode == BootMode::Efi));
+    put(&mut bytes, &manifest.authorization)?;
     put(&mut bytes, &manifest.alpine_branch)?;
     put(&mut bytes, &manifest.debian_codename)?;
     bytes.push(u8::from(manifest.gentoo_stage3.is_some()));
@@ -311,12 +390,25 @@ pub fn decode_manifest(bytes: &[u8]) -> Result<DeploymentManifest, DeploymentErr
     let serial = r.string()?;
     let wwn = r.string()?;
     let partition_table_id = r.string()?;
+    let namespace_id = r.string()?;
+    let topology = r.string()?;
     let size_bytes = r.u64()?;
+    let logical_sector_size = r.u32()?;
+    let kernel_stamp = (r.u64()?, r.u64()?);
+    let partition_count = r.u32()?;
+    if partition_count > 256 {
+        return Err(DeploymentError::Invalid("disk partition count"));
+    }
+    let mut partitions = Vec::with_capacity(partition_count as usize);
+    for _ in 0..partition_count {
+        partitions.push((r.u32()?, r.u64()?, r.u64()?));
+    }
     let boot_mode = if r.boolean()? {
         BootMode::Efi
     } else {
         BootMode::Bios
     };
+    let authorization = r.string()?;
     let alpine_branch = r.string()?;
     let debian_codename = r.string()?;
     let gentoo_stage3 = if r.boolean()? {
@@ -375,8 +467,14 @@ pub fn decode_manifest(bytes: &[u8]) -> Result<DeploymentManifest, DeploymentErr
             serial,
             wwn,
             partition_table_id,
+            namespace_id,
+            topology,
+            logical_sector_size,
+            kernel_stamp,
+            partitions,
         },
         boot_mode,
+        authorization,
         alpine_branch,
         debian_codename,
         gentoo_stage3,
@@ -410,6 +508,11 @@ impl Reader<'_> {
     fn u64(&mut self) -> Result<u64, DeploymentError> {
         Ok(u64::from_le_bytes(
             self.take(8)?.try_into().expect("eight bytes"),
+        ))
+    }
+    fn u32(&mut self) -> Result<u32, DeploymentError> {
+        Ok(u32::from_le_bytes(
+            self.take(4)?.try_into().expect("four bytes"),
         ))
     }
     fn string(&mut self) -> Result<String, DeploymentError> {

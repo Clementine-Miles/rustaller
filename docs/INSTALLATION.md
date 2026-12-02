@@ -117,10 +117,14 @@ third-party scripts, online IP/provider lookups or uploads. CPU features describ
 what the guest can use; hypervisors can mask the physical host's capabilities.
 Diagnostic collection is separate from installation authorization: incompatible
 firmware, source networking or disk identity still block installation. An eligible
-preflight reports disk identity and the exact confirmation token. Actual dispatch requires that full token, never a generic
-`--yes`. Interactive execution prompts for it; noninteractive execution requires
-`--confirm-erase 'EXACT_TOKEN_FROM_INSPECTION'`. Identity is checked again before
-handoff and in Live. Confirmation is not a substitute for backups.
+preflight reports disk identity and the exact confirmation token. Interactive
+execution prompts for it. Noninteractive execution requires
+`--confirm-erase 'EXACT_TOKEN_FROM_INSPECTION'` with the same target and
+installation settings used for inspection. Run inspection again after changing
+those settings, rebooting the source or upgrading from an earlier Rustaller
+release. A token starting with `ERASE-TOPOLOGY` acknowledges reduced disk
+identity confidence on providers that only expose stable storage slots.
+[Disk authorization and identity guarantees](SECURITY.md)
 
 ## CLI and TUI
 
