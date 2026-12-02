@@ -15,7 +15,7 @@ use crate::shared::storage::DiskLayout;
 use crate::worker::live::ValidatedLivePlan;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -140,31 +140,130 @@ impl PreparedAssets {
     }
 }
 pub(crate) struct FrpPayload {
-    binary: Vec<u8>,
-    loader: Option<Vec<u8>>,
+    binary: Option<FrpFile>,
+    loader: Option<FrpFile>,
     configuration: Vec<u8>,
     launch: FrpLaunch,
+    branch: String,
+}
+
+struct FrpFile {
+    path: PathBuf,
+    package: String,
+    digest: [u8; 32],
+    size: u64,
+}
+
+impl FrpFile {
+    fn read(
+        runner: &mut impl CommandRunner,
+        path: &Path,
+        limit: u64,
+    ) -> Result<Self, InstallError> {
+        let path = fs::canonicalize(path)?;
+        let canonical_name = path
+            .to_str()
+            .ok_or(InstallError::Invalid("invalid FRP package path"))?;
+        let listing = capture(
+            runner,
+            &command(
+                "apk",
+                ["info", "--who-owns", canonical_name],
+                "frp-authenticated-package-owner",
+            ),
+        )?;
+        let package = listing
+            .trim()
+            .split_once(" is owned by ")
+            .filter(|(file, package)| {
+                *file == canonical_name
+                    && !package.is_empty()
+                    && package
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b".+_-".contains(&byte))
+            })
+            .map(|(_, package)| package.to_owned())
+            .ok_or(InstallError::Invalid(
+                "FRP payload has no authenticated Alpine package owner",
+            ))?;
+        Self::from_path(path, package, limit)
+    }
+
+    fn from_path(path: PathBuf, package: String, limit: u64) -> Result<Self, InstallError> {
+        let metadata = fs::symlink_metadata(&path)?;
+        if !metadata.is_file() || metadata.len() == 0 || metadata.len() > limit {
+            return Err(InstallError::Invalid(
+                "invalid authenticated FRP payload size",
+            ));
+        }
+        let size = metadata.len();
+        let digest = transfer_frp(&path, size, &mut io::sink())?;
+        Ok(Self {
+            path,
+            package,
+            digest,
+            size,
+        })
+    }
+
+    fn copy_into(&self, root: &Path, relative: &str) -> Result<(), InstallError> {
+        let destination = root.join(relative);
+        validate_planned_file(&destination)?;
+        ensure_parent(&destination)?;
+        crate::fsutil::atomic_write(&destination, 0o755, |file| {
+            if transfer_frp(&self.path, self.size, file)? != self.digest {
+                return Err(InstallError::Invalid(
+                    "authenticated FRP payload changed after preparation",
+                ));
+            }
+            Ok(())
+        })
+    }
+}
+
+/// Hash and copy in one pass, keeping the source identity bound to the bytes
+/// published in the portable package inventory.
+fn transfer_frp(path: &Path, size: u64, output: &mut impl Write) -> Result<[u8; 32], InstallError> {
+    use sha2::{Digest, Sha256};
+    let mut file = File::open(path)?;
+    let mut remaining = size;
+    let mut digest = Sha256::new();
+    let mut bytes = [0; 32 * 1024];
+    while remaining > 0 {
+        let chunk = usize::try_from(remaining.min(bytes.len() as u64)).expect("buffer size");
+        file.read_exact(&mut bytes[..chunk])?;
+        output.write_all(&bytes[..chunk])?;
+        digest.update(&bytes[..chunk]);
+        remaining -= chunk as u64;
+    }
+    if file.read(&mut bytes[..1])? != 0 {
+        return Err(InstallError::Invalid("FRP payload grew after preparation"));
+    }
+    Ok(digest.finalize().into())
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum FrpLaunch {
+    Native,
     Static,
     Musl,
 }
 impl FrpLaunch {
     fn executable(self) -> &'static str {
         match self {
+            Self::Native => "/usr/bin/frpc",
             Self::Static => "/opt/rustaller/frp/frpc",
             Self::Musl => "/opt/rustaller/frp/ld-musl-x86_64.so.1",
         }
     }
     fn arguments(self) -> Vec<&'static str> {
         match self {
-            Self::Static => vec![],
+            Self::Native | Self::Static => vec![],
             Self::Musl => vec!["/opt/rustaller/frp/frpc"],
         }
     }
     fn service_command(self) -> &'static str {
         match self {
+            Self::Native => "/usr/bin/frpc",
             Self::Static => "/opt/rustaller/frp/frpc",
             Self::Musl => "/opt/rustaller/frp/ld-musl-x86_64.so.1 /opt/rustaller/frp/frpc",
         }
@@ -276,7 +375,12 @@ pub fn prepare<R: CommandRunner>(
         _ => None,
     };
     let frp = if plan.plan().frpc_config.is_some() {
-        Some(prepare_frpc(runner, work)?)
+        Some(prepare_frpc(
+            runner,
+            work,
+            plan.plan().target,
+            &manifest.alpine_branch,
+        )?)
     } else {
         None
     };
@@ -574,8 +678,10 @@ pub(crate) fn configure<R: CommandRunner>(
             }
         })?;
         enable_services(runner, root, plan.plan(), manifest)?;
-        if let Some(frp) = &assets.frp {
-            install_frpc(root, plan.plan(), frp)?;
+        if let Some(frp) = &assets.frp
+            && let Err(error) = install_frpc(runner, root, plan.plan(), frp)
+        {
+            eprintln!("Optional target FRP setup failed: {error}. Continue using ordinary SSH.");
         }
         let selected_kernel = crate::postinstall::required_kernel(plan.plan().target)
             .ok_or(InstallError::Invalid("automatic target required"))?;
@@ -1369,7 +1475,12 @@ pub(super) fn verify_efi_loader(path: &Path) -> Result<(), InstallError> {
     rustaller_boot_core::verify_efi_application(&header, size).map_err(|_| invalid())
 }
 
-fn prepare_frpc<R: CommandRunner>(runner: &mut R, work: &Path) -> Result<FrpPayload, InstallError> {
+fn prepare_frpc<R: CommandRunner>(
+    runner: &mut R,
+    work: &Path,
+    target: Target,
+    branch: &str,
+) -> Result<FrpPayload, InstallError> {
     let configuration = fs::read("/configs/frpc.toml")?;
     run_checked(
         runner,
@@ -1381,45 +1492,106 @@ fn prepare_frpc<R: CommandRunner>(runner: &mut R, work: &Path) -> Result<FrpPayl
         .stdout_mode(OutputMode::Capture)
         .stderr_mode(OutputMode::Capture),
     )?;
-    let binary = fs::read("/usr/bin/frpc")?;
-    let launch = frpc_launch(&binary)?;
+    let binary = FrpFile::read(runner, Path::new("/usr/bin/frpc"), 64 * 1024 * 1024)?;
+    let launch = frpc_launch(&mut File::open(&binary.path)?)?;
     let loader = if launch == FrpLaunch::Musl {
-        Some(fs::read("/lib/ld-musl-x86_64.so.1")?)
+        Some(FrpFile::read(
+            runner,
+            Path::new("/lib/ld-musl-x86_64.so.1"),
+            4 * 1024 * 1024,
+        )?)
     } else {
         None
     };
-    if loader
-        .as_ref()
-        .is_some_and(|bytes| bytes.is_empty() || bytes.len() > 4 * 1024 * 1024)
-    {
-        return Err(InstallError::Invalid(
-            "authenticated native frpc/loader payload is invalid",
-        ));
-    }
-    let payload = FrpPayload {
-        binary,
+    let mut payload = FrpPayload {
+        binary: Some(binary),
         loader,
         configuration,
         launch,
+        branch: branch.to_owned(),
     };
     probe_frpc_portability(runner, work, &payload)?;
+    if target == Target::Alpine {
+        // Keep the isolated configuration check for native installations too.
+        // It catches includes or paths available only in the Live root.
+        payload.launch = FrpLaunch::Native;
+        payload.binary = None;
+        payload.loader = None;
+    }
     Ok(payload)
 }
+
 fn install_frpc(
+    runner: &mut impl CommandRunner,
     root: &Path,
     plan: &crate::model::InstallPlan,
     frp: &FrpPayload,
 ) -> Result<(), InstallError> {
-    write_target(root, "opt/rustaller/frp/frpc", &frp.binary, 0o755)?;
-    if let Some(loader) = &frp.loader {
-        write_target(root, "opt/rustaller/frp/ld-musl-x86_64.so.1", loader, 0o755)?;
+    if let Some(binary) = &frp.binary {
+        binary.copy_into(root, "opt/rustaller/frp/frpc")?;
+        let digest = |bytes: &[u8]| -> String {
+            use std::fmt::Write;
+            let mut text = String::with_capacity(bytes.len() * 2);
+            for byte in bytes {
+                write!(text, "{byte:02x}").expect("string formatting");
+            }
+            text
+        };
+        let mut inventory = format!(
+            "RUSTALLER-FRP-1
+source=Alpine {}
+architecture=x86_64
+binary_package={}
+binary_sha256={}
+binary_path=/opt/rustaller/frp/frpc
+",
+            frp.branch,
+            binary.package,
+            digest(&binary.digest)
+        );
+        if let Some(loader) = &frp.loader {
+            loader.copy_into(root, "opt/rustaller/frp/ld-musl-x86_64.so.1")?;
+            inventory.push_str(&format!(
+                "loader_package={}
+loader_sha256={}
+loader_path=/opt/rustaller/frp/ld-musl-x86_64.so.1
+",
+                loader.package,
+                digest(&loader.digest)
+            ));
+        }
+        write_target(
+            root,
+            "etc/rustaller/frp-package",
+            inventory.as_bytes(),
+            0o644,
+        )?;
+    } else {
+        let mut args = vec!["apk", "add"];
+        if !plan.system.keep_package_cache {
+            args.push("--no-cache");
+        }
+        args.push("frp");
+        chroot_checked(runner, root, args, "alpine-target-native-frp")?;
     }
     write_target(root, "etc/frp/frpc.toml", &frp.configuration, 0o600)?;
+    if frp.launch == FrpLaunch::Native {
+        run_checked(
+            runner,
+            &chroot_command(
+                root,
+                ["/usr/bin/frpc", "verify", "-c", "/etc/frp/frpc.toml"],
+                "verify-native-target-frpc-configuration",
+            )
+            .stdout_mode(OutputMode::Capture)
+            .stderr_mode(OutputMode::Capture),
+        )?;
+    }
     if plan.target.uses_openrc() {
         let mut arguments = frp.launch.arguments();
         arguments.extend(["-c", "/etc/frp/frpc.toml"]);
         let service = format!(
-            "#!/sbin/openrc-run\nname=rustaller-frpc\ncommand={}\ncommand_args=\"{}\"\ncommand_background=yes\npidfile=/run/rustaller-frpc.pid\ndepend() {{ need net; }}\n",
+            "#!/sbin/openrc-run\nname=rustaller-frpc\ncommand={}\ncommand_args=\"{}\"\nsupervisor=supervise-daemon\npidfile=/run/rustaller-frpc.pid\nrespawn_delay=5\nrespawn_max=5\nrespawn_period=120\ndepend() {{ use net; after networking; }}\n",
             frp.launch.executable(),
             arguments.join(" ")
         );
@@ -1429,7 +1601,7 @@ fn install_frpc(
         symlink("/etc/init.d/rustaller-frpc", link)?;
     } else {
         let service = format!(
-            "[Unit]\nDescription=Rustaller frpc tunnel\nWants=network-online.target\nAfter=network-online.target\n[Service]\nExecStart={} -c /etc/frp/frpc.toml\nRestart=on-failure\nRestartSec=5\n[Install]\nWantedBy=multi-user.target\n",
+            "[Unit]\nDescription=Rustaller frpc tunnel\nWants=network-online.target\nAfter=network-online.target\nStartLimitIntervalSec=120\nStartLimitBurst=5\n[Service]\nExecStart={} -c /etc/frp/frpc.toml\nRestart=on-failure\nRestartSec=5\n[Install]\nWantedBy=multi-user.target\n",
             frp.launch.service_command()
         );
         write_target(
@@ -1447,63 +1619,59 @@ fn install_frpc(
 
 /// APK authenticates the file; this parser admits only supported ELF launch
 /// modes. A minimal-chroot native probe below proves loader independence.
-fn frpc_launch(bytes: &[u8]) -> Result<FrpLaunch, InstallError> {
+fn frpc_launch(file: &mut (impl Read + Seek)) -> Result<FrpLaunch, InstallError> {
     let bad =
         || InstallError::Invalid("authenticated frpc is not a supported x86_64 ELF executable");
-    if bytes.len() < 64
-        || bytes.len() > 64 * 1024 * 1024
-        || bytes.get(..7) != Some(b"\x7fELF\x02\x01\x01")
-        || !matches!(u16::from_le_bytes([bytes[16], bytes[17]]), 2 | 3)
-        || u16::from_le_bytes([bytes[18], bytes[19]]) != 62
+    let len = file.seek(SeekFrom::End(0))?;
+    file.seek(SeekFrom::Start(0))?;
+    let mut header = [0; 64];
+    if !(64..=64 * 1024 * 1024).contains(&len) {
+        return Err(bad());
+    }
+    file.read_exact(&mut header)?;
+    if header.get(..7) != Some(b"\x7fELF\x02\x01\x01")
+        || !matches!(u16::from_le_bytes([header[16], header[17]]), 2 | 3)
+        || u16::from_le_bytes([header[18], header[19]]) != 62
     {
         return Err(bad());
     }
-    let phoff = usize::try_from(u64::from_le_bytes(
-        bytes[32..40].try_into().expect("ELF offset"),
-    ))
-    .map_err(|_| bad())?;
-    let entry = usize::from(u16::from_le_bytes([bytes[54], bytes[55]]));
-    let count = usize::from(u16::from_le_bytes([bytes[56], bytes[57]]));
+    let phoff = u64::from_le_bytes(header[32..40].try_into().expect("ELF offset"));
+    let entry = u64::from(u16::from_le_bytes([header[54], header[55]]));
+    let count = u64::from(u16::from_le_bytes([header[56], header[57]]));
     if entry != 56
-        || count == 0
-        || count > 1024
+        || !(1..=1024).contains(&count)
         || phoff < 64
-        || phoff
-            .checked_add(entry * count)
-            .is_none_or(|end| end > bytes.len())
+        || phoff.checked_add(entry * count).is_none_or(|end| end > len)
     {
         return Err(bad());
     }
     let mut interpreter = None;
     for index in 0..count {
-        let header = &bytes[phoff + index * entry..phoff + (index + 1) * entry];
-        if u32::from_le_bytes(header[..4].try_into().expect("ELF type")) != 3 {
+        file.seek(SeekFrom::Start(phoff + index * entry))?;
+        let mut program = [0; 56];
+        file.read_exact(&mut program)?;
+        if u32::from_le_bytes(program[..4].try_into().expect("ELF type")) != 3 {
             continue;
         }
         if interpreter.is_some() {
             return Err(bad());
         }
-        let offset = usize::try_from(u64::from_le_bytes(
-            header[8..16].try_into().expect("ELF offset"),
-        ))
-        .map_err(|_| bad())?;
-        let size = usize::try_from(u64::from_le_bytes(
-            header[32..40].try_into().expect("ELF size"),
-        ))
-        .map_err(|_| bad())?;
-        if !(2..=4096).contains(&size) {
+        let offset = u64::from_le_bytes(program[8..16].try_into().expect("ELF offset"));
+        let size = u64::from_le_bytes(program[32..40].try_into().expect("ELF size"));
+        if !(2..=4096).contains(&size) || offset.checked_add(size).is_none_or(|end| end > len) {
             return Err(bad());
         }
-        let end = offset.checked_add(size).ok_or_else(bad)?;
-        let text = bytes.get(offset..end).ok_or_else(bad)?;
+        let mut text = vec![0; size as usize];
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(&mut text)?;
         if text.last() != Some(&0) || text[..text.len() - 1].contains(&0) {
             return Err(bad());
         }
-        interpreter = Some(&text[..text.len() - 1]);
+        interpreter = Some(text);
     }
-    match interpreter {
+    match interpreter.as_deref() {
         None => Ok(FrpLaunch::Static),
-        Some(b"/lib/ld-musl-x86_64.so.1") => Ok(FrpLaunch::Musl),
+        Some(b"/lib/ld-musl-x86_64.so.1\0") => Ok(FrpLaunch::Musl),
         _ => Err(InstallError::Invalid(
             "frpc requires an unsupported dynamic interpreter",
         )),
@@ -1518,14 +1686,12 @@ fn probe_frpc_portability<R: CommandRunner>(
     let root = work.join("frpc-portability-check");
     std::fs::DirBuilder::new().mode(0o700).create(&root)?;
     let result = (|| {
-        write_target(&root, "opt/rustaller/frp/frpc", &frp.binary, 0o755)?;
+        frp.binary
+            .as_ref()
+            .ok_or(InstallError::Invalid("portable FRP binary missing"))?
+            .copy_into(&root, "opt/rustaller/frp/frpc")?;
         if let Some(loader) = &frp.loader {
-            write_target(
-                &root,
-                "opt/rustaller/frp/ld-musl-x86_64.so.1",
-                loader,
-                0o755,
-            )?;
+            loader.copy_into(&root, "opt/rustaller/frp/ld-musl-x86_64.so.1")?;
         }
         write_target(&root, "etc/frp/frpc.toml", &frp.configuration, 0o600)?;
         for options in [
@@ -1556,13 +1722,19 @@ pub fn start_live_services<R: CommandRunner>(
     plan: &ValidatedLivePlan,
 ) -> Result<(), InstallError> {
     if plan.plan().frpc_config.is_some() {
-        atomic_replace(Path::new("/etc/init.d/rustaller-frpc"),b"#!/sbin/openrc-run\nname=rustaller-frpc\ncommand=/usr/bin/frpc\ncommand_args=\"-c /configs/frpc.toml\"\ncommand_background=yes\npidfile=/run/rustaller-frpc.pid\n",0o755)?;
-        checked(
-            runner,
-            "rc-service",
-            ["rustaller-frpc", "start"],
-            "live-start-frpc",
-        )?;
+        let configure = || {
+            atomic_replace(Path::new("/etc/init.d/rustaller-frpc"),b"#!/sbin/openrc-run\nname=rustaller-frpc\ncommand=/usr/bin/frpc\ncommand_args=\"-c /configs/frpc.toml\"\nsupervisor=supervise-daemon\npidfile=/run/rustaller-frpc.pid\nrespawn_delay=5\nrespawn_max=5\nrespawn_period=120\n",0o755)
+        };
+        if let Err(error) = configure().map_err(InstallError::from).and_then(|()| {
+            checked(
+                runner,
+                "rc-service",
+                ["rustaller-frpc", "start"],
+                "live-start-frpc",
+            )
+        }) {
+            eprintln!("Optional Live FRP service failed: {error}. Continue using recovery SSH.");
+        }
     }
     Ok(())
 }
@@ -2500,30 +2672,40 @@ mod runtime_tests {
         }
     }
 
+    fn frpc_fixture_launch(bytes: &[u8]) -> Result<FrpLaunch, InstallError> {
+        frpc_launch(&mut io::Cursor::new(bytes))
+    }
+
+    fn frp_file(scratch: &Scratch, name: &str, bytes: &[u8]) -> FrpFile {
+        scratch.write(name, bytes);
+        FrpFile::from_path(scratch.0.join(name), format!("{name}-1.0-r0"), 4096).unwrap()
+    }
+
     #[test]
     fn frpc_launch_admits_static_or_exact_musl_and_rejects_malformed_or_foreign_interpreters() {
-        assert_eq!(frpc_launch(&elf(None)).unwrap(), FrpLaunch::Static);
+        assert_eq!(frpc_fixture_launch(&elf(None)).unwrap(), FrpLaunch::Static);
         assert_eq!(
-            frpc_launch(&elf(Some("/lib/ld-musl-x86_64.so.1"))).unwrap(),
+            frpc_fixture_launch(&elf(Some("/lib/ld-musl-x86_64.so.1"))).unwrap(),
             FrpLaunch::Musl
         );
-        assert!(frpc_launch(&elf(Some("/lib64/ld-linux-x86-64.so.2"))).is_err());
+        assert!(frpc_fixture_launch(&elf(Some("/lib64/ld-linux-x86-64.so.2"))).is_err());
         let mut bytes = elf(None);
         bytes[18..20].copy_from_slice(&183u16.to_le_bytes());
-        assert!(frpc_launch(&bytes).is_err());
+        assert!(frpc_fixture_launch(&bytes).is_err());
         let mut bytes = elf(Some("/lib/ld-musl-x86_64.so.1"));
         bytes.pop();
-        assert!(frpc_launch(&bytes).is_err());
-        assert!(frpc_launch(b"not an ELF").is_err());
+        assert!(frpc_fixture_launch(&bytes).is_err());
+        assert!(frpc_fixture_launch(b"not an ELF").is_err());
     }
     #[test]
     fn frpc_probe_is_preinstall_native_chroot_without_live_libraries_and_cleans_private_files() {
         let scratch = Scratch::new();
         let payload = FrpPayload {
-            binary: elf(None),
+            binary: Some(frp_file(&scratch, "test-frpc", &elf(None))),
             loader: None,
             configuration: b"serverAddr = 'example.invalid'\n".to_vec(),
             launch: FrpLaunch::Static,
+            branch: "v3.24".into(),
         };
         let mut runner = MockRunner::new([
             CommandOutput::new(Some(0), b"test version".to_vec(), vec![]),
@@ -2540,25 +2722,51 @@ mod runtime_tests {
         assert!(!scratch.0.join("frpc-portability-check").exists());
     }
     #[test]
+    fn changed_frpc_payload_cannot_replace_verified_files() {
+        let scratch = Scratch::new();
+        let expected = frp_file(&scratch, "live-frpc", b"authenticated package");
+        scratch.write("opt/rustaller/frp/frpc", b"previous artifact");
+        scratch.write("live-frpc", b"different apk payload");
+        assert!(
+            expected
+                .copy_into(&scratch.0, "opt/rustaller/frp/frpc")
+                .is_err()
+        );
+        assert_eq!(
+            fs::read(scratch.0.join("opt/rustaller/frp/frpc")).unwrap(),
+            b"previous artifact"
+        );
+    }
+    #[test]
     fn target_frpc_services_use_direct_static_execution_or_the_staged_musl_loader() {
         for (target, launch) in [
-            (Target::Alpine, FrpLaunch::Static),
+            (Target::Alpine, FrpLaunch::Native),
             (Target::Debian, FrpLaunch::Static),
             (Target::Arch, FrpLaunch::Musl),
             (Target::Gentoo, FrpLaunch::Musl),
         ] {
             let scratch = Scratch::new();
+            let binary = (launch != FrpLaunch::Native).then(|| {
+                frp_file(
+                    &scratch,
+                    "test-frpc",
+                    &elf((launch == FrpLaunch::Musl).then_some("/lib/ld-musl-x86_64.so.1")),
+                )
+            });
             let payload = FrpPayload {
-                binary: elf(if launch == FrpLaunch::Musl {
-                    Some("/lib/ld-musl-x86_64.so.1")
-                } else {
-                    None
-                }),
-                loader: (launch == FrpLaunch::Musl).then(|| vec![1, 2, 3]),
+                binary,
+                loader: (launch == FrpLaunch::Musl)
+                    .then(|| frp_file(&scratch, "test-musl", &[1, 2, 3])),
                 configuration: b"private test config".to_vec(),
                 launch,
+                branch: "v3.24".into(),
             };
+            let mut runner = MockRunner::new([
+                CommandOutput::new(Some(0), vec![], vec![]),
+                CommandOutput::new(Some(0), vec![], vec![]),
+            ]);
             install_frpc(
+                &mut runner,
                 &scratch.0,
                 &crate::model::InstallPlan::new(target),
                 &payload,
@@ -2576,6 +2784,21 @@ mod runtime_tests {
                 service.contains("ld-musl-x86_64.so.1"),
                 launch == FrpLaunch::Musl
             );
+            let inventory = scratch.0.join("etc/rustaller/frp-package");
+            if launch == FrpLaunch::Native {
+                assert!(service.contains("/usr/bin/frpc"));
+                assert!(!inventory.exists());
+                assert_eq!(runner.calls()[0].args[1], "apk");
+                assert_eq!(runner.calls()[0].args[4], "frp");
+            } else {
+                let inventory = fs::read_to_string(inventory).unwrap();
+                assert!(inventory.contains("binary_package=test-frpc-1.0-r0"));
+                assert!(inventory.contains("binary_sha256="));
+                assert_eq!(
+                    inventory.contains("loader_sha256="),
+                    launch == FrpLaunch::Musl
+                );
+            }
             assert_eq!(
                 fs::metadata(scratch.0.join("etc/frp/frpc.toml"))
                     .unwrap()

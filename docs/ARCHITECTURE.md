@@ -31,7 +31,7 @@ flowchart TD
     C --> D[Authenticate resources and create private initrd handoff]
     D --> E[Native PID 1 shutdown and kexec]
     E --> F[Alpine Live: modules, temporary network and rescue SSH]
-    F --> G[Revalidate disk identity, RAM, sectors, mounts and swap]
+    F --> G[Prepare target resources and revalidate devices, disk usage, storage and memory]
     G --> H[Prepare filesystems and install selected distribution]
     H --> I[Configure accounts, kernel, firmware boot and network and optional swap]
     I --> J[Verify target, unmount, sync and one final reboot]
@@ -80,10 +80,11 @@ Refresh scans only flat native `/boot` files, matches each kernel with its
 distribution-specific initramfs name, and stages complete ordinary-file copies
 in a unique generation directory. It checks the recorded FAT UUID, holds a
 Linux-root advisory lock, checks capacity, syncs all payloads, validates every
-configuration reference, and then publishes `rustaller/boot.toml`. A self-contained
-previous configuration and its generation remain available, including previous
-entries in the active menu. FAT rename/sync cannot promise journaled-filesystem
-power-loss atomicity; recovery can restore the validated previous configuration.
+configuration reference, and then publishes `rustaller/boot.toml`. The helper
+checks the staged initramfs against recorded driver requirements and retains a
+previous generation when its matching target module tree remains available.
+FAT publication uses rename and sync. Recovery can restore a validated previous
+configuration if the corresponding payload and modules are still intact.
 The installed boot-update contract and firmware TOML format are independent of
 the installation plan schema.
 
@@ -128,7 +129,9 @@ The embedded worker matches the host runtime.
 
 - `host/network.rs`: observe source addresses, applied policy and supported routing;
   `host/handoff.rs` retains authenticated installation preparation and kexec.
-- `worker/initrd_network.rs`: restore connectivity in temporary Alpine Live.
+- `worker/initrd_network.rs` and `worker/devices.rs` restore and verify Live
+  connectivity, supervise per-family DHCP, and resolve current device and driver
+  identities for installation.
 - `shared/network.rs`: pure final target rendering, kernel prerequisites, and
   publication of native interface/DNS/MTU/TCP/module/GAI configuration.
 - `shared/configure.rs`: target isolation, safe bounded reads, complete output
@@ -142,11 +145,17 @@ installation failure retains Live and prevents the final reboot.
 
 ## First boot and limitations
 
-Alpine's generated ifupdown configuration uses interface names, so a one-shot
-Rust worker repairs them from captured MAC addresses before networking starts.
+Alpine's generated ifupdown configuration uses interface names. A bounded
+Rust worker resolves the required MAC addresses and repairs names before
+networking starts. Failed repair keeps its inputs for retry.
 Systemd target files match MAC addresses directly and need no filename repair.
-Arch's first-boot full upgrade uses the same required CachyOS server kernel and
-refreshes the initramfs and boot files. Failure retains its pending retry marker.
+Arch finishes the mandatory CachyOS server transaction during installation.
+An explicit maintenance start upgrades the target and refreshes its initramfs
+and boot files. Failure retains the pending marker for a deliberate retry.
+
+FRP uses a separately supervised service. Alpine's package manager owns the
+native executable. On other targets, Rustaller records provenance and hashes
+for the independently managed copy. [FRP update and removal](INSTALLATION.md#optional-frp-tunnel)
 
 `rustaller reset` cancels installer-owned preparation. The Live worker can cancel
 before erasure. TUI routes retain separate plan, read-only preflight, native

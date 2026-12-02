@@ -151,6 +151,42 @@ XFS and ext4 support an optional target swapfile. Source inspection and
 cancellation also work with an existing Btrfs source root where the other
 preflight requirements are met.
 
+## Optional FRP tunnel
+
+`--frpc-config` stages a private client configuration. Rustaller validates it
+with the authenticated Alpine client before erasure. FRP has its own service
+and restart limit. Ordinary SSH remains available if the tunnel cannot start.
+On Alpine targets, APK owns and updates `frp` from the native repository. Use
+the normal signed APK upgrade path and restart `rustaller-frpc` after an update.
+
+Other targets use the authenticated Alpine client under `/opt/rustaller/frp`.
+Rustaller verifies the standalone executable or the client with its matching
+musl loader in an isolated root. `/etc/rustaller/frp-package` records the Alpine
+branch, architecture, APK owner and version, SHA-256, and path of each file.
+The target package manager does not track these copies. The host administrator
+owns their security updates.
+
+For replacement, install `frp` through signed APK repositories in a clean,
+trusted x86-64 Alpine environment. Record the package owners with
+`apk info --who-owns`, and obtain the matching musl loader from the same package
+environment if the client needs it. Transfer both files and their SHA-256
+digests over a trusted channel. Stage them in a separate root-owned directory
+on the target, verify the digests, and run the staged client with `--version`
+and `verify -c /etc/frp/frpc.toml` using its staged loader when applicable.
+Stop `rustaller-frpc`, keep the old directory and service command, then rename
+the staged directory to `/opt/rustaller/frp`. Update the service command if the
+launch mode changed. Start the service and verify the tunnel before replacing
+the inventory and removing the old files. If activation fails, stop the
+service, restore its prior files and command, and start it again. Keep
+`/etc/frp/frpc.toml` owned by root with mode `0600` throughout.
+
+To remove the tunnel, stop and disable `rustaller-frpc` under OpenRC or systemd
+and remove its service file. On systemd, reload the unit definitions with
+`systemctl daemon-reload`. Remove the private configuration when no longer
+needed. For standalone installs, remove `/opt/rustaller/frp` and
+`/etc/rustaller/frp-package`. On Alpine, use `apk del frp` if no other service
+uses the package.
+
 ## Build and inspect
 
 ```console
